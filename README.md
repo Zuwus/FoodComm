@@ -854,3 +854,296 @@ These decisions should be finalized during product design and technical planning
 ---
 
 **End of FoodComm PRD v0.1**
+
+
+# FoodComm — UI/UX Specification
+
+**Version:** 0.1  
+**Date:** December 2026  
+**Status:** Initial Design Specification
+
+---
+
+## 1. Design Objective
+
+FoodComm should make discovering food feel effortless.
+
+The interface should accommodate two kinds of users:
+
+- People who already know what they want to eat.
+- People who have no idea what they want and simply want to explore.
+
+The experience should prioritize simplicity, accessibility, visual clarity, and ease of navigation.
+
+## 2. Homepage
+
+The homepage is centered around one primary question:
+
+**"What are you craving?"**
+
+### Primary elements
+
+- FoodComm branding.
+- Prominent craving search field.
+- Search button.
+- Secondary Explore Map option.
+- Navigation to Favorites and other essential sections.
+
+### Primary interaction
+
+Users enter a craving, such as:
+
+- Korean fried chicken
+- Ramen
+- Burgers
+- Halo-halo
+- Affordable lunch
+
+Pressing the search button opens Craving Discovery results.
+
+### Alternative interaction
+
+Users who do not know what to search can select **Explore the Map**.
+
+This opens Explore Mode directly without requiring a search query.
+
+## 3. Craving Discovery
+
+Craving Discovery is the primary search experience.
+
+After submitting a craving, users are presented with:
+
+- An interactive restaurant map.
+- Restaurant markers.
+- A synchronized restaurant list.
+- Search filters and sorting controls.
+
+The map and restaurant list must work together.
+
+Selecting a restaurant card highlights its corresponding map marker. Selecting a map marker identifies the corresponding restaurant listing.
+
+## 4. Explore Mode
+
+Explore Mode provides restaurant discovery without requiring a specific craving.
+
+Users should immediately be able to browse nearby food establishments.
+
+Available filters include:
+
+- Budget.
+- Search radius.
+- Cuisine.
+- Food category.
+- Restaurant type.
+- Operating status, when reliable information is available.
+- Ratings.
+
+Explore Mode should use the same map and restaurant-list interface as Craving Discovery.
+
+## 5. Filter Bar
+
+Filters should appear as a compact, horizontally scrollable row of controls.
+
+Users can expand individual filters to access additional options.
+
+### 5.1 Budget
+
+Support both:
+
+- Individual budget.
+- Group budget.
+
+Example individual budget choices:
+
+- Any budget.
+- ₱50–100.
+- ₱100–200.
+- ₱200–300.
+- ₱300+.
+
+Ranges should be configurable and should not be treated as fixed limits.
+
+Group budgets should account for the total available amount and group size.
+
+### 5.2 Search Radius
+
+Suggested choices:
+
+- 1 km.
+- 3 km.
+- 5 km.
+- 10 km.
+- Custom distance.
+
+### 5.3 Cuisine and Food Categories
+
+Allow users to select relevant food categories and cuisines.
+
+### 5.4 Operating Status
+
+Provide an Open Now filter when sufficiently reliable operating-hour data is available.
+
+## 6. Multi-Select Sorting and Prioritization
+
+Unlike traditional sorting menus, FoodComm should allow users to select multiple ranking preferences simultaneously.
+
+Available priorities:
+
+- Highest rated.
+- Lowest price.
+- Nearest first.
+- Most reviewed.
+
+Users should be able to:
+
+- Select multiple priorities.
+- Remove selected priorities.
+- Reorder selected priorities.
+- Clear all priorities.
+
+### Ranking behavior
+
+The order of selected priorities determines their importance.
+
+For example:
+
+1. Highest rated.
+2. Lowest price.
+3. Nearest first.
+
+The recommendation system should prioritize the first criterion, then use subsequent criteria to distinguish between otherwise comparable results.
+
+The system must avoid implying that multiple criteria are independently guaranteed to be maximized.
+
+## 7. Restaurant Cards
+
+Restaurant cards should communicate important information without requiring users to open the full restaurant profile.
+
+### Required information
+
+- Restaurant name.
+- Restaurant or food photograph, when available.
+- Operating status, when verified.
+- Rating and review count, when available.
+- Cuisine or food category.
+- Estimated price range per person.
+- Approximate distance.
+- Favorite action.
+- View details action.
+
+### Additional information
+
+When available, cards may also display:
+
+- Popular dishes.
+- Individual dish prices.
+- Budget match indicators.
+
+### Price transparency
+
+FoodComm must distinguish between:
+
+- Verified menu prices.
+- Estimated restaurant price ranges.
+- Unavailable price information.
+
+Estimates must never be presented as verified menu prices.
+
+## 8. Restaurant Details
+
+Selecting a restaurant opens its detailed profile.
+
+The profile should support:
+
+**Basic Information**
+- Establishment name.
+- Photographs.
+- Address.
+- Contact information.
+- Operating hours.
+
+**Food Information**
+- Cuisine.
+- Food categories.
+- Menu.
+- Popular dishes.
+- Dish prices.
+- Estimated price range.
+
+**Location**
+- Map location.
+- Distance.
+- External navigation.
+
+**Community**
+- Ratings.
+- Reviews.
+- Favorite action.
+
+Information should only be displayed when available and sufficiently reliable.
+
+## 9. Responsive Layout
+
+### Desktop
+
+Use a split layout:
+
+- Map on one side.
+- Restaurant list on the other.
+- Search and filters above the results.
+
+The map and list should remain synchronized.
+
+### Mobile
+
+Use a map-first layout:
+
+- Map occupies most of the screen.
+- Filter controls remain accessible.
+- Restaurant results appear in a draggable bottom panel.
+- Selecting a result highlights its map marker.
+
+Both layouts should provide equivalent essential functionality.
+
+## 10. Visual Direction
+
+The visual identity is not finalized.
+
+The design should prioritize:
+
+- Clear typography.
+- Strong visual hierarchy.
+- Readable restaurant information.
+- Attractive food photography.
+- Consistent spacing.
+- Accessible color contrast.
+- Responsive components.
+
+Avoid unnecessary decorative elements and clutter.
+
+The interface should feel like a polished food-discovery product rather than a generic business directory.
+
+## 11. Core Interaction Principles
+
+1. Users must be able to explore without registering.
+2. Users must be able to search without configuring every filter.
+3. Filters should be optional and easy to modify.
+4. Map and restaurant listings must remain synchronized.
+5. Selected priorities must influence result ranking predictably.
+6. Budget information must be transparent.
+7. Restaurant information must not be fabricated.
+8. Essential discovery features must remain free.
+
+## 12. Initial Screen Development Order
+
+1. Homepage.
+2. Craving Discovery results.
+3. Explore Mode.
+4. Restaurant cards and list.
+5. Restaurant details.
+6. Favorites.
+7. Settings and preferences.
+
+---
+
+**End of FoodComm UI/UX Specification v0.1**
