@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test:restaurants": "node --test api/places.test.mjs api/restaurants.test.mjs src/features/restaurants/services/openStreetMapPlaces.test.mjs src/features/restaurants/services/openStreetMapViewport.test.mjs src/features/restaurants/services/restaurantMapNavigation.test.mjs src/features/restaurants/services/restaurantMapper.test.mjs src/features/restaurants/services/restaurantRepository.test.mjs src/lib/database/postgresRestaurantRepository.test.mjs",
+    "test:restaurants": "node --test api/places.test.mjs api/_lib/placesCache.test.mjs api/restaurants.test.mjs src/features/restaurants/services/openStreetMapPlaces.test.mjs src/features/restaurants/services/openStreetMapViewport.test.mjs src/features/restaurants/services/restaurantMapNavigation.test.mjs src/features/restaurants/services/restaurantMapper.test.mjs src/features/restaurants/services/restaurantRepository.test.mjs src/lib/database/postgresRestaurantRepository.test.mjs",
     "db:migrate": "node scripts/db/migrate.mjs",
     "test:migrations": "node --test scripts/db/migrate.test.mjs"
   },

@@ -1,10 +1,18 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  createAsyncSuccessCache,
+  type AsyncSuccessCache,
+  getBoundingBoxCacheKey,
+} from "./_lib/placesCache.ts";
 
 const overpassEndpoints = [
   "https://overpass.openstreetmap.fr/api/interpreter",
   "https://maps.vk.com/osm/tools/overpass/api/interpreter",
 ] as const;
-const overpassTimeoutMs = 4_000;
+const overpassTimeoutMs = 2_000;
+const overpassRequestBudgetMs = 4_000;
+const placesCacheTtlMs = 60_000;
+const placesCacheMaxEntries = 100;
 const maxLatitudeSpan = 0.5;
 const maxLongitudeSpan = 0.5;
 const maxBoundingBoxArea = 0.1;
@@ -71,17 +79,36 @@ interface OverpassResult {
   payload: OverpassPayload;
 }
 
+interface PlacesResponseBody {
+  source: {
+    provider: "OpenStreetMap";
+    attribution: string;
+    license: string;
+    copyrightUrl: string;
+  };
+  places: Place[];
+}
+
+interface CachedPlacesResponse {
+  body: PlacesResponseBody;
+  hostname: string;
+  deduplicatedPlaceCount: number;
+}
+
 class OverpassRequestError extends Error {
   readonly timedOut: boolean;
   readonly failure: UpstreamFailure;
+  readonly providerAttempts: number;
 
   constructor(
     timedOut: boolean,
     failure: UpstreamFailure,
+    providerAttempts: number,
   ) {
     super("All Overpass endpoints failed.");
     this.timedOut = timedOut;
     this.failure = failure;
+    this.providerAttempts = providerAttempts;
   }
 }
 
@@ -131,7 +158,7 @@ function parseBounds(params: URLSearchParams): BoundingBox {
 }
 
 function buildOverpassQuery(bounds: BoundingBox): string {
-  return `[out:json][timeout:7];
+  return `[out:json][timeout:3];
 nwr["amenity"~"^(restaurant|cafe|fast_food|food_court)$"](${bounds.south},${bounds.west},${bounds.north},${bounds.east});
 out center tags;`;
 }
@@ -161,6 +188,7 @@ function logEndpointAttempt(
   endpoint: string,
   details: {
     httpStatus: number | null;
+    durationMs: number;
     timedOut: boolean;
     responseParsingFailed: boolean;
     rawElementCount: number | null;
@@ -176,19 +204,34 @@ function logEndpointAttempt(
 async function fetchOverpassPayload(
   bounds: BoundingBox,
 ): Promise<OverpassResult> {
+  const startedAt = performance.now();
   let timedOut = false;
   let failure: UpstreamFailure = "network";
+  let providerAttempts = 0;
   const body = new URLSearchParams({
     data: buildOverpassQuery(bounds),
   });
 
   for (const endpoint of overpassEndpoints) {
+    const remainingBudgetMs = overpassRequestBudgetMs -
+      (performance.now() - startedAt);
+    if (remainingBudgetMs <= 0) {
+      timedOut = true;
+      break;
+    }
+
+    providerAttempts += 1;
+    const attemptStartedAt = performance.now();
+    const attemptTimeoutMs = Math.min(
+      overpassTimeoutMs,
+      Math.max(1, Math.floor(remainingBudgetMs)),
+    );
     const controller = new AbortController();
     let endpointTimedOut = false;
     const timeoutId = setTimeout(() => {
       endpointTimedOut = true;
       controller.abort();
-    }, overpassTimeoutMs);
+    }, attemptTimeoutMs);
 
     try {
       let upstream: Response;
@@ -209,6 +252,7 @@ async function fetchOverpassPayload(
         failure = "network";
         logEndpointAttempt(endpoint, {
           httpStatus: null,
+          durationMs: Math.round(performance.now() - attemptStartedAt),
           timedOut: requestTimedOut,
           responseParsingFailed: false,
           rawElementCount: null,
@@ -224,6 +268,7 @@ async function fetchOverpassPayload(
         failure = "http";
         logEndpointAttempt(endpoint, {
           httpStatus: upstream.status,
+          durationMs: Math.round(performance.now() - attemptStartedAt),
           timedOut: requestTimedOut,
           responseParsingFailed: false,
           rawElementCount: null,
@@ -242,6 +287,7 @@ async function fetchOverpassPayload(
         failure = "invalid-json";
         logEndpointAttempt(endpoint, {
           httpStatus: upstream.status,
+          durationMs: Math.round(performance.now() - attemptStartedAt),
           timedOut: requestTimedOut,
           responseParsingFailed: true,
           rawElementCount: null,
@@ -255,6 +301,7 @@ async function fetchOverpassPayload(
         failure = "incomplete";
         logEndpointAttempt(endpoint, {
           httpStatus: upstream.status,
+          durationMs: Math.round(performance.now() - attemptStartedAt),
           timedOut: false,
           responseParsingFailed: true,
           rawElementCount:
@@ -268,6 +315,7 @@ async function fetchOverpassPayload(
 
       logEndpointAttempt(endpoint, {
         httpStatus: upstream.status,
+        durationMs: Math.round(performance.now() - attemptStartedAt),
         timedOut: false,
         responseParsingFailed: false,
         rawElementCount: payload.elements.length,
@@ -279,7 +327,7 @@ async function fetchOverpassPayload(
     }
   }
 
-  throw new OverpassRequestError(timedOut, failure);
+  throw new OverpassRequestError(timedOut, failure, providerAttempts);
 }
 
 function readTag(tags: Record<string, unknown>, ...keys: string[]): string | null {
@@ -572,71 +620,113 @@ function isTimeout(error: unknown): boolean {
   );
 }
 
-export default async function handler(
-  request: IncomingMessage,
-  response: ServerResponse,
-): Promise<void> {
-  if (request.method !== "GET") {
-    response.setHeader("Allow", "GET");
-    sendJson(response, 405, { error: "Method not allowed." });
-    return;
-  }
+const placesResponseCache = createAsyncSuccessCache<CachedPlacesResponse>({
+  ttlMs: placesCacheTtlMs,
+  maxEntries: placesCacheMaxEntries,
+});
 
-  let bounds: BoundingBox;
-  try {
-    const requestUrl = new URL(
-      request.url ?? "/",
-      `http://${request.headers.host ?? "localhost"}`,
-    );
-    bounds = parseBounds(requestUrl.searchParams);
-  } catch (error) {
-    if (error instanceof InvalidBoundsError) {
-      sendJson(response, 400, { error: error.message });
+export function createPlacesHandler(
+  cache: AsyncSuccessCache<CachedPlacesResponse> = placesResponseCache,
+) {
+  return async function handler(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    const requestStartedAt = performance.now();
+    if (request.method !== "GET") {
+      response.setHeader("Allow", "GET");
+      sendJson(response, 405, { error: "Method not allowed." });
       return;
     }
-    sendJson(response, 400, { error: "Invalid request URL." });
-    return;
-  }
 
-  let overpassResult: OverpassResult;
-  try {
-    overpassResult = await fetchOverpassPayload(bounds);
-  } catch (error) {
-    const requestError = error instanceof OverpassRequestError
-      ? error
-      : new OverpassRequestError(isTimeout(error), "network");
-    const statusCode = requestError.timedOut ? 504 : 502;
-    const message = requestError.timedOut
-      ? "The OpenStreetMap query timed out. Please try again."
-      : requestError.failure === "network"
-      ? "The OpenStreetMap service could not be reached."
-      : requestError.failure === "invalid-json"
-      ? "The OpenStreetMap service returned invalid JSON."
-      : requestError.failure === "incomplete"
-      ? "The OpenStreetMap response was incomplete."
-      : "The OpenStreetMap service returned an error.";
-    sendJson(response, statusCode, { error: message });
-    return;
-  }
+    let bounds: BoundingBox;
+    try {
+      const requestUrl = new URL(
+        request.url ?? "/",
+        `http://${request.headers.host ?? "localhost"}`,
+      );
+      bounds = parseBounds(requestUrl.searchParams);
+    } catch (error) {
+      if (error instanceof InvalidBoundsError) {
+        sendJson(response, 400, { error: error.message });
+        return;
+      }
+      sendJson(response, 400, { error: "Invalid request URL." });
+      return;
+    }
 
-  const normalizedPlaces = overpassResult.payload.elements
-    .map(normalizePlace)
-    .filter((place): place is Place => place !== null);
-  const places = deduplicatePlaces(normalizedPlaces);
-  console.info("[places] Overpass normalization", {
-    hostname: new URL(overpassResult.endpoint).hostname,
-    rawElementCount: overpassResult.payload.elements.length,
-    normalizedElementCount: normalizedPlaces.length,
-    deduplicatedPlaceCount: places.length,
-  });
+    const boundsCacheKey = getBoundingBoxCacheKey(bounds);
+    try {
+      const result = await cache.getOrLoad(boundsCacheKey, async () => {
+        const overpassResult = await fetchOverpassPayload(bounds);
+        const normalizedPlaces = overpassResult.payload.elements
+          .map(normalizePlace)
+          .filter((place): place is Place => place !== null);
+        const places = deduplicatePlaces(normalizedPlaces);
+        const hostname = new URL(overpassResult.endpoint).hostname;
+        console.info("[places] Overpass normalization", {
+          hostname,
+          rawElementCount: overpassResult.payload.elements.length,
+          normalizedElementCount: normalizedPlaces.length,
+          deduplicatedPlaceCount: places.length,
+        });
 
-  sendJson(response, 200, {
-    source: {
-      provider: "OpenStreetMap",
-      attribution: "© OpenStreetMap contributors",
-      license: "Open Database License (ODbL)",
-      copyrightUrl: "https://www.openstreetmap.org/copyright",
-    },
-    places,
-  });
+        return {
+          body: {
+            source: {
+              provider: "OpenStreetMap",
+              attribution: "© OpenStreetMap contributors",
+              license: "Open Database License (ODbL)",
+              copyrightUrl: "https://www.openstreetmap.org/copyright",
+            },
+            places,
+          },
+          hostname,
+          deduplicatedPlaceCount: places.length,
+        };
+      });
+
+      console.info("[places] request completed", {
+        bounds: boundsCacheKey,
+        durationMs: Math.round(performance.now() - requestStartedAt),
+        cache: result.cacheHit
+          ? "hit"
+          : result.deduplicated
+          ? "coalesced"
+          : "miss",
+        hostname: result.value.hostname,
+        placeCount: result.value.deduplicatedPlaceCount,
+      });
+      response.setHeader(
+        "Cache-Control",
+        "public, max-age=0, s-maxage=60, stale-while-revalidate=30",
+      );
+      sendJson(response, 200, result.value.body);
+    } catch (error) {
+      const requestError = error instanceof OverpassRequestError
+        ? error
+        : new OverpassRequestError(isTimeout(error), "network", 0);
+      const statusCode = requestError.timedOut ? 504 : 502;
+      const message = requestError.timedOut
+        ? "The OpenStreetMap query timed out. Please try again."
+        : requestError.failure === "network"
+        ? "The OpenStreetMap service could not be reached."
+        : requestError.failure === "invalid-json"
+        ? "The OpenStreetMap service returned invalid JSON."
+        : requestError.failure === "incomplete"
+        ? "The OpenStreetMap response was incomplete."
+        : "The OpenStreetMap service returned an error.";
+      console.warn("[places] request failed", {
+        bounds: boundsCacheKey,
+        durationMs: Math.round(performance.now() - requestStartedAt),
+        statusCode,
+        timedOut: requestError.timedOut,
+        failure: requestError.failure,
+        providerAttempts: requestError.providerAttempts,
+      });
+      sendJson(response, statusCode, { error: message });
+    }
+  };
 }
+
+export default createPlacesHandler();

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import placesHandler from "./places.ts";
+import { createAsyncSuccessCache } from "./_lib/placesCache.ts";
+import { createPlacesHandler } from "./places.ts";
 
 const requestUrl =
   "/api/places?south=7.17&west=125.44&north=7.21&east=125.48";
@@ -21,35 +22,58 @@ function makeResponse() {
   };
 }
 
-async function invokeHandler(fetchImplementation) {
+async function invokeHandler(fetchImplementation, {
+  url = requestUrl,
+  handler = createPlacesHandler(createAsyncSuccessCache({
+    ttlMs: 60_000,
+    maxEntries: 100,
+  })),
+} = {}) {
   const originalFetch = globalThis.fetch;
   const originalInfo = console.info;
+  const originalWarn = console.warn;
   const diagnostics = [];
+  const requestSummaries = [];
+  const warnings = [];
   const response = makeResponse();
   globalThis.fetch = fetchImplementation;
-  console.info = (...args) => diagnostics.push(args);
+  console.info = (...args) => {
+    diagnostics.push(args);
+    if (args[0] === "[places] request completed") {
+      requestSummaries.push(args[1]);
+    }
+  };
+  console.warn = (...args) => warnings.push(args);
 
   try {
-    await placesHandler({
+    await handler({
       method: "GET",
-      url: requestUrl,
+      url,
       headers: { host: "localhost" },
     }, response);
   } finally {
     globalThis.fetch = originalFetch;
     console.info = originalInfo;
+    console.warn = originalWarn;
   }
 
   const logs = diagnostics.map(([event, details]) => ({ event, details }));
+  const attempts = logs
+    .filter(({ event }) => event === "[places] Overpass endpoint attempt")
+    .map(({ details }) => details);
   return {
     statusCode: response.statusCode,
     body: JSON.parse(response.body),
-    diagnostics: logs
-      .filter(({ event }) => event === "[places] Overpass endpoint attempt")
-      .map(({ details }) => details),
+    headers: response.headers,
+    diagnostics: attempts.map(({ durationMs: _durationMs, ...details }) =>
+      details
+    ),
+    attemptDurations: attempts.map(({ durationMs }) => durationMs),
     normalization: logs.find(({ event }) =>
       event === "[places] Overpass normalization"
     )?.details ?? null,
+    requestSummary: requestSummaries.at(-1) ?? null,
+    warnings,
   };
 }
 
@@ -91,6 +115,10 @@ test("primary Overpass succeeds with the valid reported bounds", async (t) => {
   t.mock.timers.tick(4_000);
 
   assert.equal(result.statusCode, 200);
+  assert.equal(
+    result.headers.get("Cache-Control"),
+    "public, max-age=0, s-maxage=60, stale-while-revalidate=30",
+  );
   assert.equal(requestSignal.aborted, false);
   assert.equal(requests.length, 1);
   assert.equal(
@@ -120,16 +148,14 @@ test("primary Overpass succeeds with the valid reported bounds", async (t) => {
     normalizedElementCount: 0,
     deduplicatedPlaceCount: 0,
   });
+  assert.equal(result.requestSummary.cache, "miss");
+  assert.equal(result.requestSummary.placeCount, 0);
+  assert.ok(result.attemptDurations.every(Number.isFinite));
 });
 
-test("fallback succeeds after the primary provider times out", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("fallback succeeds after the primary provider times out", async () => {
   const requests = [];
-  let resolveFallbackStarted;
-  const fallbackStarted = new Promise((resolve) => {
-    resolveFallbackStarted = resolve;
-  });
-  const resultPromise = invokeHandler(async (input, init) => {
+  const result = await invokeHandler(async (input, init) => {
     requests.push({
       url: String(input),
       signal: init.signal,
@@ -144,12 +170,8 @@ test("fallback succeeds after the primary provider times out", async (t) => {
       });
     }
 
-    resolveFallbackStarted();
     return successfulOverpassResponse();
   });
-  t.mock.timers.tick(4_000);
-  await fallbackStarted;
-  const result = await resultPromise;
 
   assert.equal(result.statusCode, 200);
   assert.deepEqual(requests.map(({ url }) => url), [
@@ -160,23 +182,16 @@ test("fallback succeeds after the primary provider times out", async (t) => {
   assert.equal(requests[1].signal.aborted, false);
   assert.equal(result.diagnostics[0].timedOut, true);
   assert.equal(result.diagnostics[1].timedOut, false);
-  t.mock.timers.tick(4_000);
   assert.equal(requests[1].signal.aborted, false);
 });
 
-test("both providers timing out returns a bounded 504 response", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("both providers timing out returns a bounded 504 response", async () => {
   const requests = [];
-  let resolveFallbackStarted;
-  const fallbackStarted = new Promise((resolve) => {
-    resolveFallbackStarted = resolve;
-  });
-  const resultPromise = invokeHandler(async (input, init) => {
+  const result = await invokeHandler(async (input, init) => {
     requests.push({
       url: String(input),
       signal: init.signal,
     });
-    if (requests.length === 2) resolveFallbackStarted();
     return new Promise((_resolve, reject) => {
       init.signal.addEventListener(
         "abort",
@@ -185,10 +200,6 @@ test("both providers timing out returns a bounded 504 response", async (t) => {
       );
     });
   });
-  t.mock.timers.tick(4_000);
-  await fallbackStarted;
-  t.mock.timers.tick(4_000);
-  const result = await resultPromise;
 
   assert.equal(result.statusCode, 504);
   assert.deepEqual(result.body, {
@@ -197,6 +208,8 @@ test("both providers timing out returns a bounded 504 response", async (t) => {
   assert.equal(requests.length, 2);
   assert.ok(requests.every(({ signal }) => signal.aborted));
   assert.ok(result.diagnostics.every((attempt) => attempt.timedOut));
+  assert.equal(result.warnings[0][1].statusCode, 504);
+  assert.equal(result.warnings[0][1].providerAttempts, 2);
 });
 
 test("fallback succeeds after the primary endpoint returns an error", async () => {
@@ -578,4 +591,75 @@ test("network exception diagnostics do not expose raw error details", async () =
       .includes(secretText),
     false,
   );
+});
+
+test("normalized equivalent bounds share a successful cached response", async () => {
+  const handler = createPlacesHandler(createAsyncSuccessCache({
+    ttlMs: 60_000,
+    maxEntries: 10,
+  }));
+  let upstreamRequests = 0;
+  const fetchImplementation = async () => {
+    upstreamRequests += 1;
+    return successfulOverpassResponse();
+  };
+
+  const first = await invokeHandler(fetchImplementation, { handler });
+  const second = await invokeHandler(fetchImplementation, {
+    handler,
+    url: "/api/places?south=7.170&west=125.440&north=7.210&east=125.480",
+  });
+
+  assert.equal(first.statusCode, 200);
+  assert.equal(second.statusCode, 200);
+  assert.equal(upstreamRequests, 1);
+  assert.deepEqual(second.body, first.body);
+  assert.equal(second.requestSummary.cache, "hit");
+});
+
+test("failed upstream requests are not cached and can be retried", async () => {
+  const handler = createPlacesHandler(createAsyncSuccessCache({
+    ttlMs: 60_000,
+    maxEntries: 10,
+  }));
+  let upstreamRequests = 0;
+  const fetchImplementation = async () => {
+    upstreamRequests += 1;
+    if (upstreamRequests <= 2) {
+      throw new TypeError("temporary network error");
+    }
+    return successfulOverpassResponse();
+  };
+
+  const failed = await invokeHandler(fetchImplementation, { handler });
+  const retried = await invokeHandler(fetchImplementation, { handler });
+
+  assert.equal(failed.statusCode, 502);
+  assert.equal(retried.statusCode, 200);
+  assert.equal(upstreamRequests, 3);
+  assert.equal(retried.requestSummary.cache, "miss");
+});
+
+test("a failed request does not replace a prior successful cached response", async () => {
+  const handler = createPlacesHandler(createAsyncSuccessCache({
+    ttlMs: 60_000,
+    maxEntries: 10,
+  }));
+  let upstreamRequests = 0;
+  const fetchImplementation = async () => {
+    upstreamRequests += 1;
+    if (upstreamRequests > 1) throw new TypeError("must not replace cache");
+    return overpassResponse([
+      restaurantNode(901, "Cached Kitchen", 7.18, 125.45),
+    ]);
+  };
+
+  const initial = await invokeHandler(fetchImplementation, { handler });
+  const subsequent = await invokeHandler(fetchImplementation, { handler });
+
+  assert.equal(initial.statusCode, 200);
+  assert.equal(subsequent.statusCode, 200);
+  assert.equal(upstreamRequests, 1);
+  assert.equal(subsequent.body.places[0].osmId, 901);
+  assert.equal(subsequent.requestSummary.cache, "hit");
 });
