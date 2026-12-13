@@ -3,7 +3,7 @@ import {
   createAsyncSuccessCache,
   type AsyncSuccessCache,
   getBoundingBoxCacheKey,
-} from "./_lib/placesCache.ts";
+} from "./_lib/placesCache.js";
 
 const overpassEndpoints = [
   "https://overpass.openstreetmap.fr/api/interpreter",
