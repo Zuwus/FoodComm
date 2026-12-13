@@ -22,7 +22,7 @@ export interface RestaurantRow {
   phone: string | null;
   email: string | null;
   website: string | null;
-  status: RestaurantStatus;
+  status: Exclude<RestaurantStatus, "unknown">;
   timezone: string | null;
   verification_status: VerificationStatus;
   price_status: PriceInformation["status"];

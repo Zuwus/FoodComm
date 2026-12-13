@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
+    "test:restaurants": "node --test api/places.test.mjs api/restaurants.test.mjs src/features/restaurants/services/openStreetMapPlaces.test.mjs src/features/restaurants/services/openStreetMapViewport.test.mjs src/features/restaurants/services/restaurantMapNavigation.test.mjs src/features/restaurants/services/restaurantMapper.test.mjs src/features/restaurants/services/restaurantRepository.test.mjs src/lib/database/postgresRestaurantRepository.test.mjs",
     "db:migrate": "node scripts/db/migrate.mjs",
     "test:migrations": "node --test scripts/db/migrate.test.mjs"
   },
@@ -25,6 +26,7 @@
     "@tailwindcss/vite": "^4.3.5",
     "@types/leaflet": "^1.9.23",
     "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/devtools": "^0.8.3",

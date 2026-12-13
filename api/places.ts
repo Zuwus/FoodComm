@@ -1,7 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-const overpassEndpoint = "https://overpass-api.de/api/interpreter";
-const overpassTimeoutMs = 8_000;
+const overpassEndpoints = [
+  "https://overpass.openstreetmap.fr/api/interpreter",
+  "https://maps.vk.com/osm/tools/overpass/api/interpreter",
+] as const;
+const overpassTimeoutMs = 4_000;
 const maxLatitudeSpan = 0.5;
 const maxLongitudeSpan = 0.5;
 const maxBoundingBoxArea = 0.1;
@@ -21,17 +24,66 @@ interface Place {
   osmId: number;
   osmType: OsmType;
   osmUrl: string;
+  sourceReferences: OsmSourceReference[];
+  address: string | null;
+  addressComponents: AddressComponents;
   name: string | null;
+  description: string | null;
+  shortDescription: string | null;
   latitude: number;
   longitude: number;
   category: PlaceCategory;
   cuisine: string | null;
+  email: string | null;
+  imageUrl: string | null;
   website: string | null;
   phone: string | null;
   openingHours: string | null;
 }
 
+interface AddressComponents {
+  street: string | null;
+  houseNumber: string | null;
+  suburb: string | null;
+  city: string | null;
+  postcode: string | null;
+}
+
+interface OsmSourceReference {
+  osmId: number;
+  osmType: OsmType;
+  osmUrl: string;
+}
+
+interface PlaceCluster {
+  place: Place;
+  coordinates: Array<{ latitude: number; longitude: number }>;
+}
+
 class InvalidBoundsError extends Error {}
+
+type UpstreamFailure = "network" | "http" | "invalid-json" | "incomplete";
+type OverpassPayload = Record<string, unknown> & { elements: unknown[] };
+const duplicateDistanceMeters = 20;
+
+interface OverpassResult {
+  endpoint: string;
+  payload: OverpassPayload;
+}
+
+class OverpassRequestError extends Error {
+  readonly timedOut: boolean;
+  readonly failure: UpstreamFailure;
+
+  constructor(
+    timedOut: boolean,
+    failure: UpstreamFailure,
+  ) {
+    super("All Overpass endpoints failed.");
+    this.timedOut = timedOut;
+    this.failure = failure;
+  }
+}
 
 function parseCoordinate(params: URLSearchParams, name: string): number {
   const raw = params.get(name);
@@ -88,14 +140,208 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isOverpassPayload(
+  value: unknown,
+): value is Record<string, unknown> & { elements: unknown[] } {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.elements) &&
+    !(typeof value.remark === "string" && value.remark.trim() !== "")
+  );
+}
+
+function sanitizeUpstreamError(error: unknown): string {
+  if (isTimeout(error)) return "Request timed out.";
+  if (error instanceof SyntaxError) return "Response parsing failed.";
+  if (error instanceof TypeError) return "Network request failed.";
+  return "Upstream request failed.";
+}
+
+function logEndpointAttempt(
+  endpoint: string,
+  details: {
+    httpStatus: number | null;
+    timedOut: boolean;
+    responseParsingFailed: boolean;
+    rawElementCount: number | null;
+    errorMessage: string | null;
+  },
+): void {
+  console.info("[places] Overpass endpoint attempt", {
+    hostname: new URL(endpoint).hostname,
+    ...details,
+  });
+}
+
+async function fetchOverpassPayload(
+  bounds: BoundingBox,
+): Promise<OverpassResult> {
+  let timedOut = false;
+  let failure: UpstreamFailure = "network";
+  const body = new URLSearchParams({
+    data: buildOverpassQuery(bounds),
+  });
+
+  for (const endpoint of overpassEndpoints) {
+    const controller = new AbortController();
+    let endpointTimedOut = false;
+    const timeoutId = setTimeout(() => {
+      endpointTimedOut = true;
+      controller.abort();
+    }, overpassTimeoutMs);
+
+    try {
+      let upstream: Response;
+      try {
+        upstream = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": "FoodComm/1.0",
+          },
+          body,
+          signal: controller.signal,
+        });
+      } catch (error) {
+        const requestTimedOut = endpointTimedOut || isTimeout(error);
+        if (requestTimedOut) timedOut = true;
+        failure = "network";
+        logEndpointAttempt(endpoint, {
+          httpStatus: null,
+          timedOut: requestTimedOut,
+          responseParsingFailed: false,
+          rawElementCount: null,
+          errorMessage: sanitizeUpstreamError(error),
+        });
+        continue;
+      }
+
+      if (!upstream.ok) {
+        const requestTimedOut =
+          upstream.status === 408 || upstream.status === 504;
+        if (requestTimedOut) timedOut = true;
+        failure = "http";
+        logEndpointAttempt(endpoint, {
+          httpStatus: upstream.status,
+          timedOut: requestTimedOut,
+          responseParsingFailed: false,
+          rawElementCount: null,
+          errorMessage: `Upstream returned HTTP ${upstream.status}.`,
+        });
+        controller.abort();
+        continue;
+      }
+
+      let payload: unknown;
+      try {
+        payload = await upstream.json();
+      } catch (error) {
+        const requestTimedOut = endpointTimedOut || isTimeout(error);
+        if (requestTimedOut) timedOut = true;
+        failure = "invalid-json";
+        logEndpointAttempt(endpoint, {
+          httpStatus: upstream.status,
+          timedOut: requestTimedOut,
+          responseParsingFailed: true,
+          rawElementCount: null,
+          errorMessage: sanitizeUpstreamError(error),
+        });
+        controller.abort();
+        continue;
+      }
+
+      if (!isOverpassPayload(payload)) {
+        failure = "incomplete";
+        logEndpointAttempt(endpoint, {
+          httpStatus: upstream.status,
+          timedOut: false,
+          responseParsingFailed: true,
+          rawElementCount:
+            isRecord(payload) && Array.isArray(payload.elements)
+              ? payload.elements.length
+              : null,
+          errorMessage: "Response did not contain valid Overpass data.",
+        });
+        continue;
+      }
+
+      logEndpointAttempt(endpoint, {
+        httpStatus: upstream.status,
+        timedOut: false,
+        responseParsingFailed: false,
+        rawElementCount: payload.elements.length,
+        errorMessage: null,
+      });
+      return { endpoint, payload };
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  throw new OverpassRequestError(timedOut, failure);
+}
+
 function readTag(tags: Record<string, unknown>, ...keys: string[]): string | null {
   for (const key of keys) {
     const value = tags[key];
-    if (typeof value === "string" && value.trim() !== "") {
-      return value.trim();
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (
+        trimmed !== "" &&
+        trimmed.length <= 5000 &&
+        !hasControlCharacters(trimmed)
+      ) {
+        return trimmed;
+      }
     }
   }
   return null;
+}
+
+function hasControlCharacters(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const characterCode = value.charCodeAt(index);
+    if (characterCode < 32 || characterCode === 127) return true;
+  }
+  return false;
+}
+
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(
+      /^https?:\/\//i.test(value) ? value : `https://${value}`,
+    );
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      url.hostname !== "" &&
+      url.username === "" &&
+      url.password === ""
+    );
+  } catch {
+    return false;
+  }
+}
+
+function readUrlTag(tags: Record<string, unknown>, ...keys: string[]): string | null {
+  const value = readTag(tags, ...keys);
+  return value !== null && isValidHttpUrl(value) ? value : null;
+}
+
+function readEmailTag(
+  tags: Record<string, unknown>,
+  ...keys: string[]
+): string | null {
+  const value = readTag(tags, ...keys);
+  if (value === null) return null;
+
+  const addresses = value.split(/[;,]/).map((address) => address.trim());
+  return addresses.length > 0 &&
+      addresses.every((address) =>
+        /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(address)
+      )
+    ? value
+    : null;
 }
 
 function isOsmType(value: unknown): value is OsmType {
@@ -124,19 +370,189 @@ function normalizePlace(value: unknown): Place | null {
   const longitude = toCoordinate(center.lon, -180, 180);
   if (latitude === null || longitude === null) return null;
 
+  const addressComponents: AddressComponents = {
+    street: readTag(value.tags, "addr:street"),
+    houseNumber: readTag(value.tags, "addr:housenumber"),
+    suburb: readTag(value.tags, "addr:suburb"),
+    city: readTag(value.tags, "addr:city"),
+    postcode: readTag(value.tags, "addr:postcode"),
+  };
+  const componentAddress = [
+    addressComponents.houseNumber,
+    addressComponents.street,
+    addressComponents.suburb,
+    addressComponents.city,
+    addressComponents.postcode,
+  ].filter((component): component is string => component !== null).join(", ");
+  const url = `https://www.openstreetmap.org/${value.type}/${value.id}`;
+
   return {
     osmId: value.id,
     osmType: value.type,
-    osmUrl: `https://www.openstreetmap.org/${value.type}/${value.id}`,
+    osmUrl: url,
+    sourceReferences: [{
+      osmId: value.id,
+      osmType: value.type,
+      osmUrl: url,
+    }],
+    address: readTag(value.tags, "addr:full") ?? (componentAddress || null),
+    addressComponents,
     name: readTag(value.tags, "name"),
+    description: readTag(value.tags, "description"),
+    shortDescription: readTag(value.tags, "description:short"),
     latitude,
     longitude,
     category: value.tags.amenity,
     cuisine: readTag(value.tags, "cuisine"),
-    website: readTag(value.tags, "website", "contact:website"),
+    email: readEmailTag(value.tags, "email", "contact:email"),
+    imageUrl: readUrlTag(value.tags, "image", "contact:image"),
+    website: readUrlTag(value.tags, "website", "contact:website"),
     phone: readTag(value.tags, "phone", "contact:phone"),
     openingHours: readTag(value.tags, "opening_hours"),
   };
+}
+
+function normalizePlaceName(name: string | null): string | null {
+  if (!name) return null;
+
+  const normalized = name
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return normalized || null;
+}
+
+function distanceBetweenMeters(
+  first: { latitude: number; longitude: number },
+  second: { latitude: number; longitude: number },
+): number {
+  const earthRadiusMeters = 6_371_000;
+  const toRadians = (degrees: number) => (degrees * Math.PI) / 180;
+  const latitudeDifference = toRadians(second.latitude - first.latitude);
+  const longitudeDifference = toRadians(second.longitude - first.longitude);
+  const firstLatitude = toRadians(first.latitude);
+  const secondLatitude = toRadians(second.latitude);
+  const haversine =
+    Math.sin(latitudeDifference / 2) ** 2 +
+    Math.cos(firstLatitude) *
+      Math.cos(secondLatitude) *
+      Math.sin(longitudeDifference / 2) ** 2;
+
+  return 2 * earthRadiusMeters *
+    Math.asin(Math.sqrt(Math.min(1, Math.max(0, haversine))));
+}
+
+function placeCompleteness(place: Place): number {
+  return [
+    place.name,
+    place.address,
+    place.addressComponents.street,
+    place.addressComponents.houseNumber,
+    place.addressComponents.suburb,
+    place.addressComponents.city,
+    place.addressComponents.postcode,
+    place.description,
+    place.shortDescription,
+    place.cuisine,
+    place.email,
+    place.imageUrl,
+    place.website,
+    place.phone,
+    place.openingHours,
+  ].filter((value) => value !== null).length;
+}
+
+function mergePlaces(first: Place, second: Place): Place {
+  const preferred = placeCompleteness(second) > placeCompleteness(first)
+    ? second
+    : first;
+  const additional = preferred === first ? second : first;
+  const sourceReferences = new Map<string, OsmSourceReference>();
+
+  for (const reference of [
+    ...first.sourceReferences,
+    ...second.sourceReferences,
+  ]) {
+    sourceReferences.set(
+      `${reference.osmType}/${reference.osmId}`,
+      reference,
+    );
+  }
+
+  return {
+    ...preferred,
+    name: preferred.name ?? additional.name,
+    address: preferred.address ?? additional.address,
+    addressComponents: {
+      street: preferred.addressComponents.street ??
+        additional.addressComponents.street,
+      houseNumber: preferred.addressComponents.houseNumber ??
+        additional.addressComponents.houseNumber,
+      suburb: preferred.addressComponents.suburb ??
+        additional.addressComponents.suburb,
+      city: preferred.addressComponents.city ??
+        additional.addressComponents.city,
+      postcode: preferred.addressComponents.postcode ??
+        additional.addressComponents.postcode,
+    },
+    description: preferred.description ?? additional.description,
+    shortDescription: preferred.shortDescription ??
+      additional.shortDescription,
+    cuisine: preferred.cuisine ?? additional.cuisine,
+    email: preferred.email ?? additional.email,
+    imageUrl: preferred.imageUrl ?? additional.imageUrl,
+    website: preferred.website ?? additional.website,
+    phone: preferred.phone ?? additional.phone,
+    openingHours: preferred.openingHours ?? additional.openingHours,
+    sourceReferences: [...sourceReferences.values()],
+  };
+}
+
+function deduplicatePlaces(places: Place[]): Place[] {
+  const clusters: PlaceCluster[] = [];
+  const clustersByNameAndCategory = new Map<string, PlaceCluster[]>();
+
+  for (const place of places) {
+    const normalizedName = normalizePlaceName(place.name);
+    if (!normalizedName) {
+      clusters.push({
+        place,
+        coordinates: [{ latitude: place.latitude, longitude: place.longitude }],
+      });
+      continue;
+    }
+
+    const key = `${place.category}\u0000${normalizedName}`;
+    const matchingClusters = clustersByNameAndCategory.get(key) ?? [];
+    const matchingCluster = matchingClusters.find((cluster) =>
+      cluster.coordinates.every((coordinates) =>
+        distanceBetweenMeters(coordinates, place) <= duplicateDistanceMeters
+      )
+    );
+
+    if (matchingCluster) {
+      matchingCluster.place = mergePlaces(matchingCluster.place, place);
+      matchingCluster.coordinates.push({
+        latitude: place.latitude,
+        longitude: place.longitude,
+      });
+      continue;
+    }
+
+    const cluster: PlaceCluster = {
+      place,
+      coordinates: [{ latitude: place.latitude, longitude: place.longitude }],
+    };
+    clusters.push(cluster);
+    matchingClusters.push(cluster);
+    clustersByNameAndCategory.set(key, matchingClusters);
+  }
+
+  return clusters.map(({ place }) => place);
 }
 
 function sendJson(
@@ -182,69 +598,37 @@ export default async function handler(
     return;
   }
 
-  let upstream: Response;
+  let overpassResult: OverpassResult;
   try {
-    upstream = await fetch(overpassEndpoint, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": "FoodComm/1.0",
-      },
-      body: new URLSearchParams({ data: buildOverpassQuery(bounds) }),
-      signal: AbortSignal.timeout(overpassTimeoutMs),
-    });
+    overpassResult = await fetchOverpassPayload(bounds);
   } catch (error) {
-    sendJson(
-      response,
-      isTimeout(error) ? 504 : 502,
-      {
-        error: isTimeout(error)
-          ? "The OpenStreetMap query timed out. Please try again."
-          : "The OpenStreetMap service could not be reached.",
-      },
-    );
+    const requestError = error instanceof OverpassRequestError
+      ? error
+      : new OverpassRequestError(isTimeout(error), "network");
+    const statusCode = requestError.timedOut ? 504 : 502;
+    const message = requestError.timedOut
+      ? "The OpenStreetMap query timed out. Please try again."
+      : requestError.failure === "network"
+      ? "The OpenStreetMap service could not be reached."
+      : requestError.failure === "invalid-json"
+      ? "The OpenStreetMap service returned invalid JSON."
+      : requestError.failure === "incomplete"
+      ? "The OpenStreetMap response was incomplete."
+      : "The OpenStreetMap service returned an error.";
+    sendJson(response, statusCode, { error: message });
     return;
   }
 
-  if (!upstream.ok) {
-    const timedOut = upstream.status === 408 || upstream.status === 504;
-    sendJson(response, timedOut ? 504 : 502, {
-      error: timedOut
-        ? "The OpenStreetMap query timed out. Please try again."
-        : "The OpenStreetMap service returned an error.",
-    });
-    return;
-  }
-
-  let payload: unknown;
-  try {
-    payload = await upstream.json();
-  } catch (error) {
-    sendJson(
-      response,
-      isTimeout(error) ? 504 : 502,
-      {
-        error: isTimeout(error)
-          ? "The OpenStreetMap query timed out. Please try again."
-          : "The OpenStreetMap service returned invalid JSON.",
-      },
-    );
-    return;
-  }
-
-  if (
-    !isRecord(payload) ||
-    !Array.isArray(payload.elements) ||
-    (typeof payload.remark === "string" && payload.remark.trim() !== "")
-  ) {
-    sendJson(response, 502, { error: "The OpenStreetMap response was incomplete." });
-    return;
-  }
-
-  const places = payload.elements
+  const normalizedPlaces = overpassResult.payload.elements
     .map(normalizePlace)
     .filter((place): place is Place => place !== null);
+  const places = deduplicatePlaces(normalizedPlaces);
+  console.info("[places] Overpass normalization", {
+    hostname: new URL(overpassResult.endpoint).hostname,
+    rawElementCount: overpassResult.payload.elements.length,
+    normalizedElementCount: normalizedPlaces.length,
+    deduplicatedPlaceCount: places.length,
+  });
 
   sendJson(response, 200, {
     source: {

@@ -1,11 +1,11 @@
 import {
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
+  useCallback,
   useEffect,
   useState,
 } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import type { PanInfo } from "framer-motion";
 import {
   ArrowRight,
   Beef,
@@ -13,6 +13,7 @@ import {
   ChevronUp,
   Clock3,
   Coffee,
+  Filter,
   LocateFixed,
   MapPin,
   Moon,
@@ -30,11 +31,38 @@ import { MapContainer, Marker, Popup, TileLayer, useMap } from "react-leaflet";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import {
+  combineRestaurantSources,
+  developmentRestaurantRepository,
+  loadRestaurantsWithFallback,
   restaurantRepository,
+  queryRestaurantCollection,
+  type RestaurantSearchFilters,
+  type RestaurantSortField,
 } from "../features/restaurants/services/restaurantRepository";
+import {
+  initialOpenStreetMapViewportState,
+  rejectOpenStreetMapViewportRequest,
+  resetOpenStreetMapViewportState,
+  resolveOpenStreetMapViewportRequest,
+  startOpenStreetMapViewportRequest,
+} from "../features/restaurants/services/openStreetMapViewport";
+import {
+  getRestaurantSelectionZoom,
+} from "../features/restaurants/services/restaurantMapNavigation";
+import {
+  formatReviewSummary,
+  getRestaurantDescription,
+  getRestaurantImage,
+} from "../features/restaurants/services/restaurantPresentation";
+import { getRestaurantBudgetStatus } from "../features/restaurants/services/restaurantPriceFilter";
+import {
+  fetchOpenStreetMapPlaces,
+  type PlacesBounds,
+} from "../features/restaurants/services/openStreetMapPlaces";
 import type {
   Coordinates,
   Menu,
+  MenuItem,
   PriceInformation,
   Restaurant,
   RestaurantIconName,
@@ -156,13 +184,127 @@ function formatDistance(distanceKm: number | null): string {
 }
 
 function formatRestaurantCategory(restaurant: Restaurant): string {
-  return restaurant.categories.map((category) => category.name).join(" ");
+  return restaurant.categories.map((category) => category.name).join(" ") ||
+    "Food venue";
+}
+
+function displayRestaurantName(name: string | null): string {
+  return name ?? "Unnamed place";
+}
+
+function getOsmReferenceKey(reference: {
+  osmId: number;
+  osmType: string;
+}): string {
+  return `${reference.osmType}/${reference.osmId}`;
+}
+
+function getRestaurantIcon(restaurant: Restaurant): RestaurantIconName | null {
+  if (restaurant.icon) return restaurant.icon;
+  const description = [
+    ...restaurant.cuisines,
+    ...restaurant.categories.map((category) => category.name),
+  ].join(" ").toLocaleLowerCase();
+
+  if (/\b(pizza|italian)\b/.test(description)) return "pizza";
+  if (/\b(cafe|coffee|café)\b/.test(description)) return "coffee";
+  if (/\b(beef|burger|steak|grill)\b/.test(description)) return "beef";
+  if (/\b(soup|ramen|noodle|pho)\b/.test(description)) return "soup";
+  return null;
+}
+
+function getSafeExternalUrl(value: string | null): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(
+      /^[a-z][a-z\d+.-]*:\/\//i.test(value) ? value : `https://${value}`,
+    );
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? url.toString()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function getRestaurantSourceLabel(restaurant: Restaurant): string {
+  switch (restaurant.source.kind) {
+    case "fixture":
+      return "Fictional demo";
+    case "openstreetmap":
+      return "OpenStreetMap";
+    case "database":
+      return "FoodComm";
+  }
+}
+
+function groupMenuItems(items: MenuItem[]): [string, MenuItem[]][] {
+  const groups = new Map<string, MenuItem[]>();
+  for (const item of items) {
+    const category = item.category.trim() || "Other";
+    const group = groups.get(category) ?? [];
+    group.push(item);
+    groups.set(category, group);
+  }
+  return [...groups.entries()];
 }
 
 function formatOperatingStatus(status: Restaurant["operatingStatus"]): string {
   if (status === "unknown") return "Hours unavailable";
 
   return status === "open" ? "Open" : "Closed";
+}
+
+function formatPriceStatus(price: PriceInformation): string {
+  if (price.status === "unknown") return "Unavailable";
+  return price.status === "estimate" ? "Estimated" : "Verified";
+}
+
+function formatRestaurantPrice(
+  restaurant: Restaurant,
+  budget: RestaurantSearchFilters["budget"],
+): string {
+  const price = restaurant.priceInformation;
+  if (price.status === "unknown") return "Price unavailable";
+
+  const priceLabel = `${formatPrice(price)} · ${formatPriceStatus(price)}`;
+  if (!budget) return priceLabel;
+
+  const comparison = getRestaurantBudgetStatus(price, budget);
+  if (comparison === "currency-mismatch") {
+    return `${priceLabel} · Not compared with ${budget.currency} budget`;
+  }
+  if (comparison === "range-overlaps-budget") {
+    return `${priceLabel} · Range overlaps budget`;
+  }
+  return `${priceLabel} · Within budget`;
+}
+
+function formatRestaurantStatus(restaurant: Restaurant): string {
+  if (restaurant.operatingStatus !== "unknown") {
+    return formatOperatingStatus(restaurant.operatingStatus);
+  }
+  return restaurant.openingHours ? "Schedule listed" : "Hours unavailable";
+}
+
+function quantizeMapBounds(bounds: PlacesBounds): PlacesBounds {
+  const precision = 1000;
+  return {
+    south: Math.floor(bounds.south * precision) / precision,
+    west: Math.floor(bounds.west * precision) / precision,
+    north: Math.ceil(bounds.north * precision) / precision,
+    east: Math.ceil(bounds.east * precision) / precision,
+  };
+}
+
+function mapBoundsKey(bounds: PlacesBounds): string {
+  return `${bounds.south},${bounds.west},${bounds.north},${bounds.east}`;
+}
+
+const mapBoundsDebounceMs = 250;
+
+function isRestaurantSortField(value: string): value is RestaurantSortField {
+  return ["rating", "price", "distance", "reviewCount"].includes(value);
 }
 
 /* =========================================
@@ -192,11 +334,11 @@ function FoodIllustration({
    MAP MARKERS
 ========================================= */
 
-const createRestaurantIcon = (selected: boolean) =>
+const createRestaurantIcon = (selected: boolean, fromOpenStreetMap: boolean) =>
   L.divIcon({
     className: "restaurant-marker-wrapper",
     html: `
-      <div class="restaurant-marker ${selected ? "selected" : ""}">
+      <div class="restaurant-marker ${selected ? "selected" : ""} ${fromOpenStreetMap ? "from-osm" : ""}">
         <svg
           xmlns="http://www.w3.org/2000/svg"
           width="21"
@@ -233,8 +375,46 @@ function MapController({
 
   useEffect(() => {
     map.invalidateSize();
-    map.flyTo(center, 15, { duration: 1.2 });
+    map.flyTo(center, getRestaurantSelectionZoom(map.getZoom()), {
+      duration: 1.2,
+    });
   }, [center, map]);
+
+  return null;
+}
+
+function MapBoundsReporter({
+  onBoundsChange,
+}: {
+  onBoundsChange: (bounds: PlacesBounds) => void;
+}) {
+  const map = useMap();
+
+  useEffect(() => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const reportBounds = () => {
+      const bounds = map.getBounds();
+      const currentBounds = {
+        south: bounds.getSouth(),
+        west: bounds.getWest(),
+        north: bounds.getNorth(),
+        east: bounds.getEast(),
+      };
+
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        onBoundsChange(currentBounds);
+      }, mapBoundsDebounceMs);
+    };
+
+    reportBounds();
+    map.on("moveend", reportBounds);
+    return () => {
+      map.off("moveend", reportBounds);
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+    };
+  }, [map, onBoundsChange]);
 
   return null;
 }
@@ -254,7 +434,7 @@ function App() {
     string | null
   >(null);
 
-  const [detailExpanded, setDetailExpanded] = useState(false);
+  const [detailExpanded, setDetailExpanded] = useState(true);
 
   const [mapCenter, setMapCenter] = useState<[number, number]>(
     DEFAULT_MAP_CENTER,
@@ -265,10 +445,20 @@ function App() {
   });
   const [restaurantRequestVersion, setRestaurantRequestVersion] = useState(0);
   const [restaurantResponse, setRestaurantResponse] = useState<{
-    requestKey: string;
+    requestVersion: number;
     results: RestaurantSearchResult[];
     error: string | null;
   } | null>(null);
+  const [mapBounds, setMapBounds] = useState<PlacesBounds | null>(null);
+  const [placesRetryVersion, setPlacesRetryVersion] = useState(0);
+  const [placesViewportState, setPlacesViewportState] = useState(
+    initialOpenStreetMapViewportState,
+  );
+  const [selectedCuisines, setSelectedCuisines] = useState<string[]>([]);
+  const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
+  const [maximumBudget, setMaximumBudget] = useState("any");
+  const [maximumDistance, setMaximumDistance] = useState("any");
+  const [sortBy, setSortBy] = useState<RestaurantSortField>("distance");
   const [menuResponse, setMenuResponse] = useState<{
     restaurantId: string;
     menus: Menu[];
@@ -282,50 +472,110 @@ function App() {
     y: 0,
   });
 
-  const restaurantRequestKey = JSON.stringify([
-    mapQuery,
-    searchCenter.latitude,
-    searchCenter.longitude,
-    restaurantRequestVersion,
-  ]);
+  const onMapBoundsChange = useCallback((bounds: PlacesBounds) => {
+    const quantizedBounds = quantizeMapBounds(bounds);
+    const nextBoundsKey = mapBoundsKey(quantizedBounds);
+    if (!mapBounds || mapBoundsKey(mapBounds) !== nextBoundsKey) {
+      setMapBounds(quantizedBounds);
+      setPlacesViewportState((state) =>
+        startOpenStreetMapViewportRequest(
+          state,
+          `${nextBoundsKey}:${placesRetryVersion}`,
+        )
+      );
+    }
+
+    const center = {
+      latitude: (quantizedBounds.south + quantizedBounds.north) / 2,
+      longitude: (quantizedBounds.west + quantizedBounds.east) / 2,
+    };
+    setSearchCenter((currentCenter) =>
+      center.latitude === currentCenter.latitude &&
+        center.longitude === currentCenter.longitude
+        ? currentCenter
+        : center
+    );
+  }, [mapBounds, placesRetryVersion]);
+
+  const placesRequestKey = mapBounds
+    ? `${mapBoundsKey(mapBounds)}:${placesRetryVersion}`
+    : null;
 
   useEffect(() => {
     let isCurrentRequest = true;
-    const filters = {
-      center: searchCenter,
-      sort: { by: "distance", direction: "asc" } as const,
-    };
-
-    const request = mapQuery.trim()
-      ? restaurantRepository.searchRestaurants(mapQuery, filters)
-      : restaurantRepository.getRestaurants(filters);
-
-    void request
-      .then((results) => {
+    void loadRestaurantsWithFallback(
+      restaurantRepository,
+      developmentRestaurantRepository,
+    )
+      .then(({ results, error, warning }) => {
         if (isCurrentRequest) {
+          if (error) {
+            console.error(
+              "Failed to load FoodComm restaurant records; showing demo listings.",
+              error,
+            );
+          }
           setRestaurantResponse({
-            requestKey: restaurantRequestKey,
+            requestVersion: restaurantRequestVersion,
             results,
-            error: null,
+            error: warning,
           });
         }
       })
       .catch((error: unknown) => {
         if (!isCurrentRequest) return;
 
-        console.error("Failed to load restaurant data.", error);
+        console.error(
+          "Failed to load restaurant records and demo fallback.",
+          error,
+        );
 
         setRestaurantResponse({
-          requestKey: restaurantRequestKey,
+          requestVersion: restaurantRequestVersion,
           results: [],
-          error: "Restaurant data could not be loaded. Please try again.",
+          error: "Restaurant records and demo listings could not be loaded.",
         });
       });
 
     return () => {
       isCurrentRequest = false;
     };
-  }, [mapQuery, restaurantRequestKey, searchCenter]);
+  }, [restaurantRequestVersion]);
+
+  useEffect(() => {
+    if (!mapOpen || !mapBounds || !placesRequestKey) return;
+
+    const controller = new AbortController();
+    void fetchOpenStreetMapPlaces(mapBounds, controller.signal)
+      .then((results) => {
+        if (controller.signal.aborted) return;
+        setPlacesViewportState((state) =>
+          resolveOpenStreetMapViewportRequest(
+            state,
+            placesRequestKey,
+            results,
+            controller.signal,
+          )
+        );
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        console.error("Failed to load OpenStreetMap places.", error);
+        const message = error instanceof Error
+            ? error.message
+            : "OpenStreetMap places could not be loaded.";
+        setPlacesViewportState((state) =>
+          rejectOpenStreetMapViewportRequest(
+            state,
+            placesRequestKey,
+            message,
+            controller.signal,
+          )
+        );
+      });
+
+    return () => controller.abort();
+  }, [mapBounds, mapOpen, placesRequestKey]);
 
   useEffect(() => {
     if (!selectedRestaurantId) return;
@@ -361,14 +611,89 @@ function App() {
   }, [selectedRestaurantId]);
 
   const hasCurrentRestaurantResponse =
-    restaurantResponse?.requestKey === restaurantRequestKey;
-  const visibleRestaurants = hasCurrentRestaurantResponse
+    restaurantResponse?.requestVersion === restaurantRequestVersion;
+  const repositoryRestaurants = hasCurrentRestaurantResponse
     ? restaurantResponse.results
     : [];
-  const restaurantError = hasCurrentRestaurantResponse
+  const fixtureError = hasCurrentRestaurantResponse
     ? restaurantResponse.error
     : null;
-  const isLoadingRestaurants = !hasCurrentRestaurantResponse;
+  const isLoadingRestaurantRecords = !hasCurrentRestaurantResponse;
+  const hasCurrentPlacesResponse = placesRequestKey !== null &&
+    placesViewportState.requestKey === placesRequestKey &&
+    (placesViewportState.status === "success" ||
+      placesViewportState.status === "error");
+  const openStreetMapRestaurants =
+    hasCurrentPlacesResponse && placesViewportState.status === "success"
+    ? placesViewportState.currentResults
+    : [];
+  const placesError =
+    hasCurrentPlacesResponse && placesViewportState.status === "error"
+      ? placesViewportState.error
+      : null;
+  const isLoadingPlaces = mapOpen &&
+    (mapBounds === null || placesViewportState.requestKey !== placesRequestKey ||
+      placesViewportState.status === "loading");
+  const databaseRestaurants = repositoryRestaurants.filter(
+    (restaurant) => restaurant.source.kind === "database",
+  );
+  const fixtureRestaurants = repositoryRestaurants.filter(
+    (restaurant) => restaurant.source.kind === "fixture",
+  );
+  const allRestaurants = combineRestaurantSources(
+    databaseRestaurants,
+    openStreetMapRestaurants,
+    fixtureRestaurants,
+  );
+  const allMapRestaurants = combineRestaurantSources(
+    databaseRestaurants,
+    placesViewportState.mapResults,
+    fixtureRestaurants,
+  );
+  const availableCuisines = Array.from(
+    new Set([
+      ...allRestaurants.flatMap((restaurant) => restaurant.cuisines),
+      ...selectedCuisines,
+    ]),
+  ).sort((first, second) => first.localeCompare(second));
+  const availableCategories = Array.from(
+    new Map(
+      allRestaurants.flatMap((restaurant) =>
+        restaurant.categories.map((category) => [category.id, category] as const)
+      ),
+    ).values(),
+  ).sort((first, second) => first.name.localeCompare(second.name));
+  const filters: RestaurantSearchFilters = {
+    cuisines: selectedCuisines,
+    categoryIds: selectedCategories,
+    budget: maximumBudget === "any"
+      ? undefined
+      : { maximum: Number(maximumBudget), currency: "PHP" },
+    center: searchCenter,
+    maxDistanceKm: maximumDistance === "any"
+      ? undefined
+      : Number(maximumDistance),
+    sort: { by: sortBy },
+  };
+  const visibleRestaurants = queryRestaurantCollection(
+    allRestaurants,
+    filters,
+    mapQuery,
+  );
+  const visibleMapRestaurants = queryRestaurantCollection(
+    allMapRestaurants,
+    filters,
+    mapQuery,
+  );
+  const visibleFixtureCount = visibleRestaurants.filter(
+    (restaurant) => restaurant.source.kind === "fixture",
+  ).length;
+  const visibleDatabaseCount = visibleRestaurants.filter(
+    (restaurant) => restaurant.source.kind === "database",
+  ).length;
+  const visibleOsmCount = visibleRestaurants.filter(
+    (restaurant) => restaurant.source.kind === "openstreetmap",
+  ).length;
   const hasCurrentMenuResponse =
     selectedRestaurantId !== null &&
     menuResponse?.restaurantId === selectedRestaurantId;
@@ -387,7 +712,9 @@ function App() {
     setRevealOrigin({ x, y });
     setMapQuery(searchTerm.trim());
     setSelectedRestaurantId(null);
-    setDetailExpanded(false);
+    setMapBounds(null);
+    setPlacesViewportState(resetOpenStreetMapViewportState());
+    setDetailExpanded(true);
     setMapOpen(true);
   };
 
@@ -460,30 +787,56 @@ function App() {
 
   const selectedRestaurant = visibleRestaurants.find(
     (restaurant) => restaurant.id === selectedRestaurantId,
+  ) ?? visibleMapRestaurants.find(
+    (restaurant) => restaurant.id === selectedRestaurantId,
   ) ?? null;
+  const selectedRestaurantImage = selectedRestaurant
+    ? getRestaurantImage(selectedRestaurant)
+    : null;
+  const selectedRestaurantImageUrl = selectedRestaurantImage?.url ?? null;
+  const currentOsmReferenceKeys = new Set(
+    openStreetMapRestaurants.flatMap((restaurant) =>
+      restaurant.source.kind === "openstreetmap"
+        ? restaurant.source.sourceReferences.map(getOsmReferenceKey)
+        : []
+    ),
+  );
+  const selectedRestaurantIsRetained =
+    selectedRestaurant?.source.kind === "openstreetmap" &&
+    !selectedRestaurant.source.sourceReferences.some((reference) =>
+      currentOsmReferenceKeys.has(getOsmReferenceKey(reference))
+    );
+  const selectedWebsiteUrl = selectedRestaurant
+    ? getSafeExternalUrl(selectedRestaurant.contactInformation.website)
+    : null;
+  const selectedOsmCopyrightUrl =
+    selectedRestaurant?.source.kind === "openstreetmap"
+      ? getSafeExternalUrl(selectedRestaurant.source.copyrightUrl)
+      : null;
+  const selectedOsmUrl = selectedRestaurant?.source.kind === "openstreetmap"
+    ? getSafeExternalUrl(selectedRestaurant.source.url)
+    : null;
   const selectedMenuItems = selectedRestaurantMenus.flatMap(
     (menu) => menu.items,
   );
 
   const selectRestaurant = (restaurant: RestaurantSearchResult) => {
     setSelectedRestaurantId(restaurant.id);
-    setDetailExpanded(false);
+    setDetailExpanded(true);
     setMapCenter(getMapPosition(restaurant.coordinates));
   };
 
-  /* =========================================
-     EXPANDABLE CARD DRAG
-  ========================================= */
-
-  const handleSheetDragEnd = (
-    _: globalThis.MouseEvent | TouchEvent | PointerEvent,
-    info: PanInfo,
-  ) => {
-    if (info.offset.y < -45) {
-      setDetailExpanded(true);
-    } else if (info.offset.y > 45) {
-      setDetailExpanded(false);
+  const retryOpenStreetMapPlaces = () => {
+    const nextVersion = placesRetryVersion + 1;
+    if (mapBounds) {
+      setPlacesViewportState((state) =>
+        startOpenStreetMapViewportRequest(
+          state,
+          `${mapBoundsKey(mapBounds)}:${nextVersion}`,
+        )
+      );
     }
+    setPlacesRetryVersion(nextVersion);
   };
 
   /* =========================================
@@ -687,10 +1040,24 @@ function App() {
                 <X size={20} />
               </button>
 
-              <div className="map-search-summary">
+              <label className="map-search-summary">
                 <Search size={17} />
-                <span>{mapQuery || "Explore nearby food"}</span>
-              </div>
+                <input
+                  value={mapQuery}
+                  onChange={(event) => setMapQuery(event.target.value)}
+                  placeholder="Search restaurants or cuisine"
+                  aria-label="Search places or cuisine in this map view"
+                />
+                {mapQuery && (
+                  <button
+                    type="button"
+                    aria-label="Clear search"
+                    onClick={() => setMapQuery("")}
+                  >
+                    <X size={15} />
+                  </button>
+                )}
+              </label>
 
               <button
                 className="map-location-button"
@@ -702,9 +1069,15 @@ function App() {
             </div>
 
             <div className="map-results-count">
-              {visibleRestaurants.length} sample{" "}
+              {visibleRestaurants.length}{" "}
               {visibleRestaurants.length === 1 ? "place" : "places"}
-              {mapQuery ? ` for "${mapQuery}"` : " to explore"}
+              {" · "}
+              {visibleOsmCount} OpenStreetMap
+              {" · "}
+              {visibleDatabaseCount} FoodComm
+              {" · "}
+              {visibleFixtureCount} demo
+              {mapQuery ? ` matching "${mapQuery}"` : " in this view"}
             </div>
 
             {/* MAP WORKSPACE */}
@@ -724,31 +1097,183 @@ function App() {
                   </span>
                 </div>
 
+                <div className="map-filters">
+                  <div className="map-filter-row">
+                    <details className="map-filter">
+                      <summary>
+                        <Filter size={13} />
+                        Cuisine
+                        {selectedCuisines.length > 0 &&
+                          ` (${selectedCuisines.length})`}
+                      </summary>
+                      <div className="map-filter-options">
+                        {availableCuisines.length > 0
+                          ? availableCuisines.map((cuisine) => (
+                            <label key={cuisine}>
+                              <input
+                                type="checkbox"
+                                checked={selectedCuisines.includes(cuisine)}
+                                onChange={() =>
+                                  setSelectedCuisines((current) =>
+                                    current.includes(cuisine)
+                                      ? current.filter((value) =>
+                                        value !== cuisine
+                                      )
+                                      : [...current, cuisine]
+                                  )}
+                              />
+                              <span>{cuisine}</span>
+                            </label>
+                          ))
+                          : <p>No cuisines listed in this view.</p>}
+                      </div>
+                    </details>
+
+                    <details className="map-filter">
+                      <summary>
+                        Category
+                        {selectedCategories.length > 0 &&
+                          ` (${selectedCategories.length})`}
+                      </summary>
+                      <div className="map-filter-options">
+                        {availableCategories.length > 0
+                          ? availableCategories.map((category) => (
+                            <label key={category.id}>
+                              <input
+                                type="checkbox"
+                                checked={selectedCategories.includes(
+                                  category.id,
+                                )}
+                                onChange={() =>
+                                  setSelectedCategories((current) =>
+                                    current.includes(category.id)
+                                      ? current.filter((value) =>
+                                        value !== category.id
+                                      )
+                                      : [...current, category.id]
+                                  )}
+                              />
+                              <span>{category.name}</span>
+                            </label>
+                          ))
+                          : <p>No categories listed in this view.</p>}
+                      </div>
+                    </details>
+
+                    <label className="map-filter-select">
+                      <span>Budget</span>
+                      <select
+                        value={maximumBudget}
+                        onChange={(event) =>
+                          setMaximumBudget(event.target.value)}
+                        aria-label="Maximum budget"
+                      >
+                        <option value="any">Any</option>
+                        <option value="300">Up to ₱300</option>
+                        <option value="600">Up to ₱600</option>
+                        <option value="1000">Up to ₱1,000</option>
+                        <option value="2000">Up to ₱2,000</option>
+                      </select>
+                    </label>
+
+                    <label className="map-filter-select">
+                      <span>Distance</span>
+                      <select
+                        value={maximumDistance}
+                        onChange={(event) =>
+                          setMaximumDistance(event.target.value)}
+                        aria-label="Maximum distance"
+                      >
+                        <option value="any">Any</option>
+                        <option value="1">Within 1 km</option>
+                        <option value="3">Within 3 km</option>
+                        <option value="5">Within 5 km</option>
+                        <option value="10">Within 10 km</option>
+                      </select>
+                    </label>
+
+                    <label className="map-filter-select map-sort-select">
+                      <span>Sort by</span>
+                      <select
+                        value={sortBy}
+                        onChange={(event) => {
+                          if (isRestaurantSortField(event.target.value)) {
+                            setSortBy(event.target.value);
+                          }
+                        }}
+                        aria-label="Sort places"
+                      >
+                        <option value="distance">Distance</option>
+                        <option value="rating">Rating</option>
+                        <option value="price">Price</option>
+                        <option value="reviewCount">Review count</option>
+                      </select>
+                    </label>
+
+                    {(selectedCuisines.length > 0 ||
+                      selectedCategories.length > 0 ||
+                      maximumBudget !== "any" ||
+                      maximumDistance !== "any") && (
+                      <button
+                        type="button"
+                        className="map-filter-clear"
+                        onClick={() => {
+                          setSelectedCuisines([]);
+                          setSelectedCategories([]);
+                          setMaximumBudget("any");
+                          setMaximumDistance("any");
+                        }}
+                      >
+                        Clear filters
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="map-data-status" aria-live="polite">
+                  {isLoadingRestaurantRecords && (
+                    <p>Loading FoodComm restaurant records…</p>
+                  )}
+                  {isLoadingPlaces && (
+                    <p>Searching OpenStreetMap in this map view…</p>
+                  )}
+                  {placesError && (
+                    <div className="map-source-error" role="alert">
+                      <span>{placesError}</span>
+                      <button
+                        type="button"
+                        onClick={retryOpenStreetMapPlaces}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                  {fixtureError && (
+                    <div className="map-source-error" role="alert">
+                      <span>{fixtureError}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRestaurantRequestVersion((version) =>
+                            version + 1
+                          )}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                  {hasCurrentPlacesResponse && !placesError &&
+                    openStreetMapRestaurants.length === 0 && (
+                    <p>No OpenStreetMap food places were found in this view.</p>
+                  )}
+                </div>
+
                 <div className="restaurant-list">
-                  {restaurantError
+                  {visibleRestaurants.length > 0
                     ? (
-                      <div className="restaurant-empty-state">
-                        <Search size={27} />
-                        <h3>Restaurant data unavailable</h3>
-                        <p>{restaurantError}</p>
-                        <button
-                          className="explore-button"
-                          onClick={() =>
-                            setRestaurantRequestVersion((version) => version + 1)}
-                        >
-                          Try again <ArrowRight size={17} />
-                        </button>
-                      </div>
-                    )
-                    : isLoadingRestaurants
-                    ? (
-                      <div className="restaurant-empty-state">
-                        <h3>Loading sample places...</h3>
-                      </div>
-                    )
-                    : visibleRestaurants.length > 0
-                    ? (
-                      visibleRestaurants.map((restaurant) => (
+                      visibleRestaurants.map((restaurant) => {
+                        const image = getRestaurantImage(restaurant);
+                        return (
                         <motion.button
                           type="button"
                           key={restaurant.id}
@@ -762,21 +1287,45 @@ function App() {
                           aria-pressed={selectedRestaurantId === restaurant.id}
                         >
                           <div
-                            className={`restaurant-card-visual food-type-${restaurant.icon ?? "default"}`}
+                            className={`restaurant-card-visual food-type-${getRestaurantIcon(restaurant) ?? "default"}`}
                           >
-                            <FoodIllustration
-                              type={restaurant.icon}
-                              size={52}
-                            />
+                            {image
+                              ? (
+                                <img
+                                  src={image.url}
+                                  alt={image.altText}
+                                />
+                              )
+                              : (
+                                <FoodIllustration
+                                  type={getRestaurantIcon(restaurant)}
+                                  size={52}
+                                />
+                              )}
 
-                            <span className="restaurant-visual-label">
-                              SAMPLE
+                            <span
+                              className={`restaurant-visual-label ${
+                                restaurant.source.kind === "openstreetmap"
+                                  ? "is-osm"
+                                  : ""
+                              }`}
+                              title={restaurant.source.kind === "openstreetmap"
+                                ? "OpenStreetMap place"
+                                : "Fictional demo listing"}
+                            >
+                              {restaurant.source.kind === "openstreetmap"
+                                ? "OSM"
+                                : restaurant.source.kind === "fixture"
+                                ? "DEMO"
+                                : "FOODCOMM"}
                             </span>
                           </div>
 
                           <div className="restaurant-card-info">
                             <div className="restaurant-card-title">
-                              <h3>{restaurant.name}</h3>
+                              <h3>
+                                {displayRestaurantName(restaurant.name)}
+                              </h3>
 
                               {selectedRestaurantId === restaurant.id && (
                                 <span className="selected-indicator">
@@ -790,19 +1339,21 @@ function App() {
                             </p>
 
                             <div className="restaurant-rating">
-                              <Star size={13} fill="currentColor" />
+                              {restaurant.rating !== null &&
+                                <Star size={13} fill="currentColor" />}
                               <strong>
-                                {restaurant.rating?.toFixed(1) ?? "N/A"}
+                                {restaurant.rating?.toFixed(1) ?? "No rating"}
                               </strong>
-                              <span>
-                                ({restaurant.reviewCount} reviews)
-                              </span>
+                              <span>{formatReviewSummary(restaurant)}</span>
                             </div>
 
                             <div className="restaurant-card-meta">
                               <span>
                                 <Wallet size={13} />
-                                {formatPrice(restaurant.priceInformation)}
+                                {formatRestaurantPrice(
+                                  restaurant,
+                                  filters.budget,
+                                )}
                               </span>
 
                               <span>
@@ -821,9 +1372,7 @@ function App() {
                               }`}
                             >
                               <Clock3 size={12} />
-                              {formatOperatingStatus(
-                                restaurant.operatingStatus,
-                              )}
+                              {formatRestaurantStatus(restaurant)}
                             </div>
                           </div>
 
@@ -832,23 +1381,29 @@ function App() {
                             size={17}
                           />
                         </motion.button>
-                      ))
+                        );
+                      })
                     )
                     : (
                       <div className="restaurant-empty-state">
                         <Search size={27} />
-                        <h3>No places found</h3>
+                        <h3>
+                          {isLoadingRestaurantRecords || isLoadingPlaces
+                            ? "Loading nearby places…"
+                            : "No places match these criteria"}
+                        </h3>
                         <p>
-                          We couldn't find a sample listing for "{mapQuery}".
-                          Try another food or cuisine.
+                          {isLoadingRestaurantRecords || isLoadingPlaces
+                            ? "Results from FoodComm, OpenStreetMap, and demo listings will appear here."
+                            : "Try changing your search or clearing one or more filters."}
                         </p>
                       </div>
                     )}
                 </div>
 
                 <div className="results-panel-footer">
-                  Sample ratings, prices, distances, and opening statuses. Not
-                  verified restaurant information.
+                  OpenStreetMap data © contributors. Demo listings are
+                  fictional; their ratings, prices, and hours are not verified.
                 </div>
               </aside>
 
@@ -862,32 +1417,56 @@ function App() {
                   className="foodcomm-map"
                 >
                   <MapController center={mapCenter} />
+                  <MapBoundsReporter onBoundsChange={onMapBoundsChange} />
 
                   <TileLayer
                     attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
                     url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
                   />
 
-                  {visibleRestaurants.map((restaurant) => (
-                    <Marker
-                      key={restaurant.id}
-                      position={getMapPosition(restaurant.coordinates)}
-                      icon={createRestaurantIcon(
-                        selectedRestaurantId === restaurant.id,
-                      )}
-                      eventHandlers={{
-                        click: () => selectRestaurant(restaurant),
-                      }}
-                    >
-                      <Popup>
-                        <strong>{restaurant.name}</strong>
-                        <br />
-                        {formatRestaurantCategory(restaurant)}
-                        <br />
-                        <small>{restaurant.description}</small>
-                      </Popup>
-                    </Marker>
-                  ))}
+                  {visibleMapRestaurants.map((restaurant) => {
+                    const isRetained =
+                      restaurant.source.kind === "openstreetmap" &&
+                      !restaurant.source.sourceReferences.some((reference) =>
+                        currentOsmReferenceKeys.has(
+                          getOsmReferenceKey(reference),
+                        )
+                      );
+                    return (
+                      <Marker
+                        key={restaurant.id}
+                        position={getMapPosition(restaurant.coordinates)}
+                        opacity={isRetained ? 0.55 : 1}
+                        icon={createRestaurantIcon(
+                          selectedRestaurantId === restaurant.id,
+                          restaurant.source.kind === "openstreetmap",
+                        )}
+                        eventHandlers={{
+                          click: () => selectRestaurant(restaurant),
+                        }}
+                      >
+                        <Popup>
+                          <strong>
+                            {displayRestaurantName(restaurant.name)}
+                          </strong>
+                          {isRetained && <small> · Previously loaded</small>}
+                          <br />
+                          {formatRestaurantCategory(restaurant)}
+                          <br />
+                          {getRestaurantDescription(restaurant) &&
+                            <small>
+                              {getRestaurantDescription(restaurant)}
+                            </small>}
+                          {restaurant.source.kind === "openstreetmap" && (
+                            <>
+                              <br />
+                              <small>OpenStreetMap contributor data</small>
+                            </>
+                          )}
+                        </Popup>
+                      </Marker>
+                    );
+                  })}
                 </MapContainer>
 
                 {/* EXPANDABLE RESTAURANT CARD */}
@@ -901,7 +1480,7 @@ function App() {
                       }`}
                       initial={{
                         opacity: 0,
-                        y: 35,
+                        y: shouldReduceMotion ? 0 : 12,
                       }}
                       animate={{
                         opacity: 1,
@@ -910,51 +1489,71 @@ function App() {
                       }}
                       exit={{
                         opacity: 0,
-                        y: 35,
+                        y: shouldReduceMotion ? 0 : 12,
                       }}
                       transition={{
-                        duration: 0.4,
-                        ease: [1, 1, 1, 1],
+                        opacity: {
+                          duration: shouldReduceMotion ? 0 : 0.24,
+                          ease: [0.22, 1, 0.36, 1],
+                        },
+                        y: {
+                          duration: shouldReduceMotion ? 0 : 0.3,
+                          ease: [0.22, 1, 0.36, 1],
+                        },
+                        height: {
+                          duration: shouldReduceMotion
+                            ? 0
+                            : detailExpanded
+                            ? 0.58
+                            : 0.4,
+                          ease: detailExpanded
+                            ? [0.22, 1, 0.36, 1]
+                            : [0.4, 0, 1, 1],
+                        },
                       }}
                     >
-                      {/* CARD HANDLE AND SUMMARY */}
+                      {/* CARD SUMMARY */}
 
-                      <motion.div
-                        className="detail-sheet-handle-area"
-                        drag="y"
-                        dragConstraints={{
-                          top: 0,
-                          bottom: 0,
-                        }}
-                        dragElastic={0.15}
-                        onDragEnd={handleSheetDragEnd}
-                        onClick={() => setDetailExpanded(!detailExpanded)}
-                      >
-                        <div className="detail-sheet-handle" />
-
+                      <div className="detail-sheet-header">
                         <div className="detail-sheet-summary">
                           <div
-                            className={`detail-sheet-icon food-type-${selectedRestaurant.icon}`}
+                            className={`detail-sheet-icon food-type-${getRestaurantIcon(selectedRestaurant) ?? "default"}`}
                           >
                             <FoodIllustration
-                              type={selectedRestaurant.icon}
+                              type={getRestaurantIcon(selectedRestaurant)}
                               size={29}
                             />
                           </div>
 
                           <div className="detail-sheet-summary-copy">
-                            <h3>{selectedRestaurant.name}</h3>
+                            <h3>
+                              {displayRestaurantName(selectedRestaurant.name)}
+                            </h3>
+                            <span
+                              className={`detail-sheet-source-badge source-${selectedRestaurant.source.kind}`}
+                            >
+                              {getRestaurantSourceLabel(selectedRestaurant)}
+                            </span>
 
                             <div className="detail-sheet-meta">
-                              <span>
-                                <Star size={12} fill="currentColor" />
-                                {selectedRestaurant.rating?.toFixed(1) ?? "N/A"}
+                              <span className="detail-meta-rating">
+                                {selectedRestaurant.rating !== null &&
+                                  <Star size={12} fill="currentColor" />}
+                                {selectedRestaurant.rating?.toFixed(1) ??
+                                  "No rating"}
                               </span>
 
                               <span>
-                                {formatPrice(
-                                  selectedRestaurant.priceInformation,
-                                )}
+                                <Wallet size={12} />
+                                {formatPrice(selectedRestaurant.priceInformation)}
+                                {selectedRestaurant.priceInformation.status !==
+                                    "unknown" &&
+                                  ` · ${formatPriceStatus(selectedRestaurant.priceInformation)}`}
+                              </span>
+
+                              <span>
+                                <Navigation size={12} />
+                                {formatDistance(selectedRestaurant.distanceKm)}
                               </span>
 
                               <span
@@ -967,9 +1566,8 @@ function App() {
                                     : ""
                                 }
                               >
-                                {formatOperatingStatus(
-                                  selectedRestaurant.operatingStatus,
-                                )}
+                                <Clock3 size={12} />
+                                {formatRestaurantStatus(selectedRestaurant)}
                               </span>
                             </div>
                           </div>
@@ -977,31 +1575,56 @@ function App() {
                           <button
                             type="button"
                             className="detail-sheet-toggle"
+                            aria-expanded={detailExpanded}
                             aria-label={detailExpanded
                               ? "Collapse restaurant details"
                               : "Expand restaurant details"}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              setDetailExpanded(!detailExpanded);
-                            }}
+                            onClick={() =>
+                              setDetailExpanded((expanded) => !expanded)}
                           >
                             {detailExpanded
                               ? <ChevronDown size={21} />
                               : <ChevronUp size={21} />}
                           </button>
                         </div>
-                      </motion.div>
+                      </div>
 
                       {/* EXPANDED CONTENT */}
 
-                      <div className="detail-sheet-content">
+                      <div
+                        className="detail-sheet-content"
+                        aria-hidden={!detailExpanded}
+                      >
+                        {selectedRestaurantImageUrl && (
+                          <>
+                            <img
+                              className="detail-sheet-photo"
+                              src={selectedRestaurantImageUrl}
+                              alt={selectedRestaurantImage?.altText ||
+                                displayRestaurantName(selectedRestaurant.name)}
+                            />
+                            {selectedRestaurantImage?.attribution && (
+                              <small className="detail-photo-attribution">
+                                Photo: {selectedRestaurantImage.attribution}
+                              </small>
+                            )}
+                          </>
+                        )}
+
                         <div className="detail-sheet-title">
                           <div>
                             <span className="results-eyebrow">
-                              RESTAURANT DETAILS
+                              {getRestaurantSourceLabel(selectedRestaurant)}
                             </span>
+                            {selectedRestaurantIsRetained && (
+                              <span className="detail-sheet-source-badge">
+                                Previously loaded map result
+                              </span>
+                            )}
 
-                            <h2>{selectedRestaurant.name}</h2>
+                            <h2>
+                              {displayRestaurantName(selectedRestaurant.name)}
+                            </h2>
                             <p>{formatRestaurantCategory(selectedRestaurant)}</p>
                           </div>
 
@@ -1019,15 +1642,18 @@ function App() {
                         </div>
 
                         <div className="detail-sheet-rating">
-                          <Star size={15} fill="currentColor" />
+                          {selectedRestaurant.rating !== null
+                            ? (
+                              <>
+                                <Star size={15} fill="currentColor" />
+                                <strong>
+                                  {selectedRestaurant.rating.toFixed(1)}
+                                </strong>
+                              </>
+                            )
+                            : <strong>No FoodComm rating</strong>}
 
-                          <strong>
-                            {selectedRestaurant.rating?.toFixed(1) ?? "N/A"}
-                          </strong>
-
-                          <span>
-                            ({selectedRestaurant.reviewCount} sample reviews)
-                          </span>
+                          <span>{formatReviewSummary(selectedRestaurant)}</span>
 
                           <span
                             className={
@@ -1038,16 +1664,23 @@ function App() {
                                 : ""
                             }
                           >
-                            {formatOperatingStatus(
-                              selectedRestaurant.operatingStatus,
+                            {formatRestaurantStatus(selectedRestaurant)}
+                          </span>
+                        </div>
+
+                        <div className="detail-sheet-price">
+                          <Wallet size={14} />
+                          <span>
+                            {formatRestaurantPrice(
+                              selectedRestaurant,
+                              filters.budget,
                             )}
                           </span>
                         </div>
 
                         <p className="detail-sheet-description">
-                          {selectedRestaurant.description}{" "}
-                          This is demonstration content for the FoodComm
-                          prototype.
+                          {getRestaurantDescription(selectedRestaurant) ??
+                            "No description is available for this place."}
                         </p>
 
                         {/* MENU */}
@@ -1055,42 +1688,88 @@ function App() {
                         <section className="detail-sheet-section">
                           <div className="detail-sheet-section-heading">
                             <h3>Menu</h3>
-                            <span>Sample prices</span>
+                            <span>
+                              {selectedRestaurant.source.kind === "fixture"
+                                ? "Demo menu"
+                                : selectedRestaurant.source.kind ===
+                                    "openstreetmap"
+                                ? "Not provided by OpenStreetMap"
+                                : "Available menu"}
+                            </span>
                           </div>
 
                           <div className="profile-menu-list">
-                            {menuError
+                            {selectedRestaurant.source.kind ===
+                                "openstreetmap"
+                              ? (
+                                <p>
+                                  Menu items and prices are not provided by
+                                  OpenStreetMap.
+                                </p>
+                              )
+                              : menuError
                               ? <p>{menuError}</p>
                               : isLoadingMenus
                               ? <p>Loading menu...</p>
                               : selectedMenuItems.length > 0
-                              ? selectedMenuItems.map((item) => (
-                                <div
-                                  className="profile-menu-item"
-                                  key={item.id}
-                                >
-                                  <div>
-                                    <h4>{item.name}</h4>
-                                    <p>{item.description}</p>
-                                  </div>
+                              ? groupMenuItems(selectedMenuItems).map(
+                                ([category, items]) => (
+                                  <div
+                                    className="profile-menu-category"
+                                    key={category}
+                                  >
+                                    <h4 className="profile-menu-category-title">
+                                      {category}
+                                    </h4>
+                                    {items.map((item) => (
+                                      <div
+                                        className={`profile-menu-item ${item.isAvailable ? "" : "is-unavailable"}`}
+                                        key={item.id}
+                                      >
+                                        <div>
+                                          <h4>{item.name}</h4>
+                                          <p>{item.description}</p>
+                                          {!item.isAvailable && (
+                                            <small>Currently unavailable</small>
+                                          )}
+                                        </div>
 
-                                  <strong>{formatPrice(item.price)}</strong>
-                                </div>
-                              ))
+                                        <div className="menu-item-price">
+                                          <strong>
+                                            {formatPrice(item.price)}
+                                          </strong>
+                                          {item.price.status !== "unknown" &&
+                                            <small>
+                                              {formatPriceStatus(item.price)}
+                                            </small>}
+                                        </div>
+                                        {item.isPopular && (
+                                          <span className="menu-popular-badge">
+                                            Popular
+                                          </span>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                ),
+                              )
                               : <p>No menu available.</p>}
                           </div>
                         </section>
 
-                        {/* LOCATION */}
+                        {/* LOCATION AND HOURS */}
 
                         <section className="detail-sheet-section">
-                          <h3>Location</h3>
+                          <h3>Location & hours</h3>
 
                           <div className="profile-location">
                             <MapPin size={18} />
 
                             <div>
-                              <strong>Sample map location</strong>
+                              <strong>
+                                {selectedRestaurant.address ??
+                                  "Address unavailable"}
+                              </strong>
 
                               <p>
                                 {selectedRestaurant.coordinates.latitude.toFixed(4)},
@@ -1099,7 +1778,109 @@ function App() {
                               </p>
                             </div>
                           </div>
+
+                          <div className="profile-hours">
+                            <Clock3 size={17} />
+                            <div>
+                              <strong>
+                                {formatRestaurantStatus(selectedRestaurant)}
+                              </strong>
+                              <p>
+                                {selectedRestaurant.openingHours ??
+                                  "Operating hours are unavailable."}
+                              </p>
+                            </div>
+                          </div>
+
+                          {(selectedRestaurant.contactInformation.email ||
+                            selectedRestaurant.contactInformation.website ||
+                            selectedRestaurant.contactInformation.phone) && (
+                            <div className="profile-contact">
+                              {selectedRestaurant.contactInformation.phone && (
+                                <a
+                                  href={`tel:${selectedRestaurant.contactInformation.phone}`}
+                                >
+                                  {selectedRestaurant.contactInformation.phone}
+                                </a>
+                              )}
+                              {selectedRestaurant.contactInformation.email && (
+                                <a
+                                  href={`mailto:${selectedRestaurant.contactInformation.email}`}
+                                >
+                                  {selectedRestaurant.contactInformation.email}
+                                </a>
+                              )}
+                              {selectedWebsiteUrl && (
+                                <a
+                                      href={selectedWebsiteUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                >
+                                  Visit website
+                                </a>
+                              )}
+                            </div>
+                          )}
+
+                          {selectedRestaurant.dataProvenance &&
+                            selectedRestaurant.dataProvenance.length > 0 && (
+                            <div className="profile-provenance">
+                              <strong>Information sources</strong>
+                              {selectedRestaurant.dataProvenance.map(
+                                (provenance) => {
+                                  const sourceUrl = getSafeExternalUrl(
+                                    provenance.sourceUrl,
+                                  );
+                                  return (
+                                    <p key={provenance.id}>
+                                      {provenance.fieldName.replace(/_/g, " ")}:{" "}
+                                      {sourceUrl
+                                        ? (
+                                          <a
+                                            href={sourceUrl}
+                                            target="_blank"
+                                            rel="noreferrer"
+                                          >
+                                            {provenance.sourceName}
+                                          </a>
+                                        )
+                                        : provenance.sourceName}
+                                      {provenance.verifiedAt
+                                        ? " · verified"
+                                        : ""}
+                                    </p>
+                                  );
+                                },
+                              )}
+                            </div>
+                          )}
                         </section>
+
+                        {selectedRestaurant.source.kind === "openstreetmap" &&
+                          (
+                            <p className="profile-osm-attribution">
+                              <a
+                                href={selectedOsmCopyrightUrl ??
+                                  "https://www.openstreetmap.org/copyright"}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                {selectedRestaurant.source.attribution}
+                              </a>
+                              {" · "}
+                              <a
+                                href={selectedOsmUrl ??
+                                  "https://www.openstreetmap.org/"}
+                                target="_blank"
+                                rel="noreferrer"
+                              >
+                                View {selectedRestaurant.source.osmType} #
+                                {selectedRestaurant.source.osmId}
+                              </a>
+                              {" · "}
+                              {selectedRestaurant.source.license}
+                            </p>
+                          )}
 
                         {/* SHOW ON MAP */}
 
@@ -1118,8 +1899,12 @@ function App() {
                         </button>
 
                         <p className="profile-disclaimer">
-                          This restaurant, its menu, prices, ratings, and
-                          opening status are fictional sample data.
+                          {selectedRestaurant.source.kind === "fixture"
+                            ? "Fictional demo listing. Restaurant details, menu, prices, ratings, and hours are illustrative."
+                            : selectedRestaurant.source.kind ===
+                                "openstreetmap"
+                            ? "Place details are sourced from OpenStreetMap. Ratings, menus, and prices are not provided by this source."
+                            : "Restaurant information may change; verify details directly with the restaurant."}
                         </p>
                       </div>
                     </motion.aside>
@@ -1136,10 +1921,11 @@ function App() {
               </div>
             )}
 
-            {/* DEMO NOTICE */}
+            {/* DATA SOURCE NOTICE */}
 
-            <div className="map-demo-notice">
-              Sample locations only. Not verified restaurants.
+            <div className="map-source-notice">
+              OpenStreetMap places are community data. DEMO listings are
+              fictional.
             </div>
           </motion.section>
         )}

@@ -9,7 +9,8 @@ export interface Coordinates {
 export type RestaurantStatus =
   | "active"
   | "inactive"
-  | "temporarily_closed";
+  | "temporarily_closed"
+  | "unknown";
 
 export type RestaurantOperatingStatus = "open" | "closed" | "unknown";
 
@@ -20,6 +21,37 @@ export type VerificationStatus =
   | "rejected";
 
 export type RestaurantIconName = "soup" | "beef" | "pizza" | "coffee";
+
+export interface RestaurantSourceReference {
+  osmId: number;
+  osmType: "node" | "way" | "relation";
+  url: string;
+}
+
+export type RestaurantSource =
+  | { kind: "fixture" }
+  | {
+    kind: "database";
+    openStreetMapReferences?: RestaurantSourceReference[];
+  }
+  | {
+    kind: "openstreetmap";
+    osmId: number;
+    osmType: "node" | "way" | "relation";
+    url: string;
+    sourceReferences: RestaurantSourceReference[];
+    attribution: string;
+    license: string;
+    copyrightUrl: string;
+  };
+
+export interface RestaurantAddressComponents {
+  street: string | null;
+  houseNumber: string | null;
+  suburb: string | null;
+  city: string | null;
+  postcode: string | null;
+}
 
 export interface RestaurantCategory {
   id: string;
@@ -70,7 +102,7 @@ export type PriceInformation =
     status: "unknown";
     minAmount: null;
     maxAmount: null;
-    currency: string;
+    currency: string | null;
     source: "unknown";
     lastVerifiedAt: null;
   };
@@ -98,6 +130,8 @@ export interface RestaurantDataProvenance {
   createdAt: ISODateTime;
 }
 
+export type RestaurantDataAttribution = Omit<RestaurantDataProvenance, "notes">;
+
 export interface RestaurantPhoto {
   id: string;
   restaurantId: RestaurantId;
@@ -121,9 +155,11 @@ export interface Review {
 
 export interface Restaurant {
   id: RestaurantId;
-  name: string;
-  description: string;
-  address: string;
+  name: string | null;
+  description: string | null;
+  shortDescription?: string | null;
+  address: string | null;
+  addressComponents?: RestaurantAddressComponents;
   coordinates: Coordinates;
   cuisines: string[];
   categories: RestaurantCategory[];
@@ -134,10 +170,15 @@ export interface Restaurant {
   verificationStatus: VerificationStatus;
   priceInformation: PriceInformation;
   icon: RestaurantIconName | null;
+  source: RestaurantSource;
+  imageUrl?: string | null;
+  photos?: RestaurantPhoto[];
+  openingHours?: string | null;
+  dataProvenance?: RestaurantDataAttribution[];
   rating: number | null;
-  reviewCount: number;
-  createdAt: ISODateTime;
-  updatedAt: ISODateTime;
+  reviewCount: number | null;
+  createdAt: ISODateTime | null;
+  updatedAt: ISODateTime | null;
 }
 
 export type RestaurantPresentationInput = Omit<Restaurant, "icon">;
@@ -161,6 +202,7 @@ export interface MenuItem {
   price: PriceInformation;
   category: string;
   isAvailable: boolean;
+  isPopular?: boolean;
   createdAt: ISODateTime;
   updatedAt: ISODateTime;
 }

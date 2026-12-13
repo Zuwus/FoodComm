@@ -7,6 +7,7 @@
 - `src/features/restaurants/data/fixtures.ts` holds explicitly fictional development records and menus.
 - `src/features/restaurants/types/database.ts` contains SQL row shapes, separate from the UI-facing models.
 - `src/features/restaurants/services/` contains the repository contract, fixture implementation, and row/presentation mappers.
+- `api/restaurants.ts` is the server-side, paginated PostgreSQL read endpoint; its pool and repository are isolated from browser modules.
 - `src/styles/App.css` contains application styles; `src/index.css` contains entry-level resets.
 - `src/lib/database/serverConfig.ts` validates server-provided database configuration. It is not imported by the browser application.
 - `database/migrations/` contains ordered PostgreSQL schema migrations.
@@ -15,15 +16,23 @@
 
 Prices are discriminated as `verified`, `estimate`, or `unknown`. A verified price must have a source and verification timestamp; fixture prices are estimates and are not represented as real restaurant information.
 
-`Restaurant` is the UI-facing presentation model. SQL rows use snake_case, nullable SQL fields, decimal strings, and UUID strings; the row mapper validates and normalizes them before producing the presentation model. A PostgreSQL repository must run only behind the future server API. Fixture IDs stay readable and are handled only by `DevelopmentRestaurantRepository`; a database adapter validates UUIDs and is selected explicitly, never inferred from an ID or silently replaced by fixtures.
+`Restaurant` is the UI-facing presentation model. SQL rows use snake_case, nullable SQL fields, decimal strings, and UUID strings; the row mapper validates and normalizes them before producing the presentation model. The PostgreSQL repository runs only behind the server API. Fixture IDs stay readable and are handled only by `DevelopmentRestaurantRepository`; the browser calls the API through `ApiRestaurantRepository`, never connects directly to PostgreSQL, and falls back to fixtures when there are no database records or the API is unavailable.
 
 Restaurant icons are presentation-only. The presentation mapper uses category slug first, then normalized category/cuisine text; unmatched values use the generic utensil illustration. No icon column is required in PostgreSQL.
 
-The UI requests restaurant lists, search results, details, and menus through `RestaurantRepository`. Its current implementation reads development fixtures and supports cuisine/category filters, budget and distance filters, and rating/price/distance/review-count sorting. A future browser-side HTTP repository will call a server API; the PostgreSQL repository and driver remain server-side.
+The UI requests restaurant lists, search results, details, and menus through `RestaurantRepository`. Database-backed listings, live OpenStreetMap results, and fallback fixtures retain their source identity and support cuisine/category filters, budget and distance filters, and rating/price/distance/review-count sorting.
+
+When a database record and an OSM result have the same normalized name, are within 20 metres, and have no conflicting known addresses, the database record is kept and its linked OSM references are retained. Ambiguous matches and records from separate branches remain distinct. The public listing endpoint returns active or temporarily closed, non-rejected restaurant records; it excludes inactive and rejected records.
 
 Published reviews are the source of truth for restaurant rating and review count. Migration `0002_derived_restaurant_fields.sql` removes the independently stored aggregates and adds `restaurant_review_aggregates`, which uses only published reviews. It returns a null rating and zero count when there are no published reviews. Review write requests must not accept aggregate values.
 
 Operating status is derived rather than stored for database-backed restaurants. Inactive or temporarily closed restaurants are closed. For an active restaurant, evaluate the weekly schedule using the restaurant’s IANA timezone; explicit closed days are closed, while missing schedules or unknown/invalid timezones yield unknown. An overnight schedule belongs to its opening weekday and closes on the next local day when `closes_at <= opens_at`; equal times mean 24 hours. Evaluate the current instant as local weekday and wall-clock time, checking the previous day’s overnight interval first. Repeated DST wall times produce the same schedule result; skipped local times do not occur. No fixed 24-hour UTC arithmetic should be used. The existing fixture open/closed labels remain fictional demo values, not verified schedules.
+
+## Restaurant information sources
+
+OpenStreetMap discovery is the only external restaurant-data integration. Its source references and attribution remain attached to OSM records; OSM tags do not establish prices, ratings, or reviews. Database-backed restaurant fields can carry `restaurant_data_provenance` records with owner, official-website, public-directory, government, or community-report attribution. The public listing maps source name, field, URL/reference, and observation/verification dates, but omits internal provenance notes.
+
+Official menus and owner-submitted menus can be stored in `menus` and `menu_items`; each item has a verified/estimated/unknown price and a menu/owner/community source. The current browser menu repository still reads demo fixtures, so database menus must not be presented as loaded until a server-side retrieval path is added. FoodComm reviews remain the source of rating/count, and only published reviews contribute to the existing aggregate; individual review comments are not currently listed in restaurant profiles. Owner-submitted descriptions, contacts, and schedules should be stored with field-level provenance and verification dates. No paid enrichment provider is configured or required for this workflow; adding one would require a separate cost, licensing, attribution, and data-retention review.
 
 ## Migration workflow
 
@@ -31,7 +40,7 @@ The manual Node CLI in `scripts/db/migrate.mjs` uses `pg`; its code is outside `
 
 The runner takes a PostgreSQL advisory lock, orders `NNNN_lowercase_name.sql` files, and requires a contiguous sequence starting at `0001`. It records the exact-file SHA-256 checksum in `schema_migrations`, skips matching applied migrations, and stops if an applied file is missing or its checksum changed. Each migration, its successful ledger row, and its successful attempt update commit atomically. Failed migrations are rolled back before their attempt is marked failed. A remaining `running` attempt blocks future runs and must be investigated; the runner never clears or retries it automatically. Use `npm run test:migrations` for offline runner tests.
 
-Do not edit applied migrations. The current `0001_initial_schema.sql` and `0002_derived_restaurant_fields.sql` contain explicit transaction wrappers, which the runner deliberately rejects because it owns transaction boundaries; it does not strip or rewrite SQL. Before either file has ever been applied, review and prepare a clean migration file without those wrappers. Once a migration has been applied or recorded, preserve it and make future schema changes in a new migration. If the restaurant schema already exists without a ledger, stop and manually verify/baseline the database; the runner intentionally refuses to guess its history.
+Do not edit applied migrations. The current `0001_initial_schema.sql` and `0002_derived_restaurant_fields.sql` omit outer transaction wrappers because the runner owns transaction boundaries; it does not strip or rewrite SQL. Once a migration has been applied or recorded, preserve it and make future schema changes in a new migration. If the restaurant schema already exists without a ledger, stop and manually verify/baseline the database; the runner intentionally refuses to guess its history.
 
 Before considering migration `0002_derived_restaurant_fields.sql`, audit existing timezone data using read-only queries. These checks do not infer a timezone from coordinates or declare `UTC` intentional:
 
@@ -75,8 +84,14 @@ Restaurant-level source evidence is recorded in `restaurant_data_provenance`, ke
 
 The current coordinate B-tree is for scalar latitude/longitude filtering, not efficient radius or nearest-neighbor queries. If PostGIS is supported by the selected Neon setup, add a follow-up migration that enables the extension, derives a `geography(Point, 4326)` from the canonical longitude/latitude values, and adds a GiST index for spatial predicates such as `ST_DWithin`.
 
-## Future Neon integration
+Budget filtering compares only matching currencies. A known price range matches when it intersects the requested budget interval; ranges crossing a limit are labeled as overlapping rather than fully within budget. Unknown prices and values in another currency remain visible with an explicit unavailable/not-compared label; no exchange rate is inferred.
 
-Neon access requires a server-side API component. That API should read `DATABASE_URL` from its server environment or secret manager, apply parameterized queries, and own connection pooling and migrations. The browser should call that API through a future HTTP repository implementation.
+The map keeps the latest successful and immediately preceding OSM viewport results for marker continuity. Only the latest successful response contributes OSM entries to the result list and viewport counts; older retained markers are visually subdued and labeled, and source references deduplicate overlaps.
 
-`DATABASE_URL` must never use Vite's `VITE_` prefix or be read by React code. The manual migration CLI is the only current database-driver entry point; no API server or live database connection has been provisioned. A future server-side API component is required for application queries and must keep database credentials and PostgreSQL access off the browser.
+## PostgreSQL restaurant API
+
+`api/restaurants.ts` reads the existing schema through a server-only `pg` pool and parameterized, paginated queries. It maps restaurant rows, category assignments, operating hours, photos, and published-review aggregates with the existing database mapper. The endpoint does not run migrations. `DATABASE_URL` is read only by the server API and the manual migration CLI; it must never use a `VITE_` prefix or be imported into React/browser code.
+
+The API accepts only `limit` and `offset`, validates both, and caps each page at 200 records. The browser follows pagination until all records are loaded. Database query failures return a generic service error without logging connection details; the UI falls back to demo fixtures and shows a retryable warning.
+
+The standard `npm run dev` command starts Vite only; use the Vercel development runtime to exercise serverless API routes locally. Configure `DATABASE_URL` in the server runtime or secret manager before using the endpoint. The application does not connect to a database during build or run migrations during startup. The database repository and API tests use mocked query results; no live Neon connection is required for automated tests.

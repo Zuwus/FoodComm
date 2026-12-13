@@ -2,10 +2,12 @@ import type {
   MenuItem,
   OperatingHours,
   PriceInformation,
+  RestaurantDataAttribution,
   Review,
   Restaurant,
   RestaurantCategory,
   RestaurantDataProvenance,
+  RestaurantPhoto,
 } from "../types";
 import type {
   DatabaseNumeric,
@@ -14,11 +16,16 @@ import type {
   OperatingHoursRow,
   RestaurantCategoryRow,
   RestaurantDataProvenanceRow,
+  RestaurantPhotoRow,
   RestaurantReviewAggregateRow,
   RestaurantRow,
   ReviewRow,
 } from "../types/database";
-import { calculateRestaurantOperatingStatus, deriveRestaurantIcon } from "./restaurantPresentation";
+import {
+  calculateRestaurantOperatingStatus,
+  deriveRestaurantIcon,
+  formatOperatingHours,
+} from "./restaurantPresentation.ts";
 
 const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -206,17 +213,39 @@ function mapCategory(row: RestaurantCategoryRow): RestaurantCategory {
   };
 }
 
+function mapRestaurantPhotoRow(row: RestaurantPhotoRow): RestaurantPhoto {
+  assertUuid(row.id, "restaurant_photos.id");
+  assertUuid(row.restaurant_id, "restaurant_photos.restaurant_id");
+  if (!row.url.trim()) {
+    throw new TypeError("restaurant_photos.url must not be empty.");
+  }
+
+  return {
+    id: row.id,
+    restaurantId: row.restaurant_id,
+    url: row.url,
+    altText: row.alt_text,
+    attribution: row.attribution,
+    isPrimary: row.is_primary,
+    createdAt: toIsoTimestamp(row.created_at, "restaurant_photos.created_at"),
+  };
+}
+
 export function mapRestaurantRow({
   restaurant,
   categories,
   operatingHours,
   reviewAggregate,
+  photos = [],
+  dataProvenance = [],
   now,
 }: {
   restaurant: RestaurantRow;
   categories: readonly RestaurantCategoryRow[];
   operatingHours: readonly OperatingHoursRow[];
   reviewAggregate: RestaurantReviewAggregateRow;
+  photos?: readonly RestaurantPhotoRow[];
+  dataProvenance?: readonly RestaurantDataProvenanceRow[];
   now?: Date;
 }): Restaurant {
   assertUuid(restaurant.id, "restaurants.id");
@@ -237,11 +266,44 @@ export function mapRestaurantRow({
     (hours): hours is OperatingHours => hours !== null,
   );
   const aggregates = mapReviewAggregate(reviewAggregate);
+  const photoList = photos.map(mapRestaurantPhotoRow);
+  const provenanceList = dataProvenance.map((row) => {
+    if (row.restaurant_id !== restaurant.id) {
+      throw new TypeError(
+        "Data provenance belongs to a different restaurant.",
+      );
+    }
+    const mapped = mapRestaurantDataProvenanceRow(row);
+    const {
+      id,
+      restaurantId,
+      fieldName,
+      sourceType,
+      sourceName,
+      sourceUrl,
+      sourceReference,
+      observedAt,
+      verifiedAt,
+      createdAt,
+    } = mapped;
+    return {
+      id,
+      restaurantId,
+      fieldName,
+      sourceType,
+      sourceName,
+      sourceUrl,
+      sourceReference,
+      observedAt,
+      verifiedAt,
+      createdAt,
+    } satisfies RestaurantDataAttribution;
+  });
 
   return {
     id: restaurant.id,
     name: restaurant.name,
-    description: restaurant.description,
+    description: restaurant.description.trim() || null,
     address: restaurant.address,
     coordinates: {
       latitude: restaurant.latitude,
@@ -264,12 +326,20 @@ export function mapRestaurantRow({
         validHours,
         now,
       ),
+    openingHours: hasInvalidHours
+      ? null
+      : formatOperatingHours(validHours, restaurant.timezone),
     verificationStatus: restaurant.verification_status,
     priceInformation: mapPriceInformation(restaurant),
+    imageUrl: photoList.find((photo) => photo.isPrimary)?.url ??
+      photoList[0]?.url ?? null,
+    photos: photoList,
+    dataProvenance: provenanceList,
     icon: deriveRestaurantIcon({
       categories: categoryList,
       cuisines: restaurant.cuisines,
     }),
+    source: { kind: "database" },
     rating: aggregates.rating,
     reviewCount: aggregates.reviewCount,
     createdAt: toIsoTimestamp(restaurant.created_at, "restaurants.created_at"),
