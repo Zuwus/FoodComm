@@ -1,0 +1,265 @@
+import type {
+  Menu,
+  MenuItem,
+  PriceInformation,
+  RestaurantPresentationInput,
+  RestaurantCategory,
+} from "../types";
+
+const fixtureTimestamp = "2026-01-01T00:00:00.000Z";
+
+const estimate = (minAmount: number, maxAmount = minAmount): PriceInformation => ({
+  status: "estimate",
+  minAmount,
+  maxAmount,
+  currency: "PHP",
+  source: "development_fixture",
+  lastVerifiedAt: null,
+});
+
+export const restaurantCategories: RestaurantCategory[] = [
+  {
+    id: "japanese-ramen",
+    name: "Japanese Ramen",
+    slug: "japanese-ramen",
+  },
+  {
+    id: "burgers-fast-food",
+    name: "Burgers Fast Food",
+    slug: "burgers-fast-food",
+  },
+  {
+    id: "pizza-italian",
+    name: "Pizza Italian",
+    slug: "pizza-italian",
+  },
+  {
+    id: "coffee-cafe-desserts",
+    name: "Coffee Café Desserts",
+    slug: "coffee-cafe-desserts",
+  },
+];
+
+export const developmentRestaurants: RestaurantPresentationInput[] = [
+  {
+    id: "demo-ramen-house",
+    name: "Demo Ramen House",
+    description: "A sample ramen restaurant listing.",
+    address: "Demo location, Davao City",
+    coordinates: { latitude: 7.1907, longitude: 125.4553 },
+    cuisines: ["Japanese"],
+    categories: [restaurantCategories[0]],
+    contactInformation: { phone: null, email: null, website: null },
+    status: "active",
+    timezone: "Asia/Manila",
+    operatingStatus: "open",
+    verificationStatus: "unverified",
+    priceInformation: estimate(180, 300),
+    rating: 4.7,
+    reviewCount: 128,
+    createdAt: fixtureTimestamp,
+    updatedAt: fixtureTimestamp,
+  },
+  {
+    id: "demo-burger-spot",
+    name: "Demo Burger Spot",
+    description: "A sample burger restaurant listing.",
+    address: "Demo location, Davao City",
+    coordinates: { latitude: 7.195, longitude: 125.46 },
+    cuisines: ["American"],
+    categories: [restaurantCategories[1]],
+    contactInformation: { phone: null, email: null, website: null },
+    status: "active",
+    timezone: "Asia/Manila",
+    operatingStatus: "open",
+    verificationStatus: "unverified",
+    priceInformation: estimate(120, 250),
+    rating: 4.5,
+    reviewCount: 96,
+    createdAt: fixtureTimestamp,
+    updatedAt: fixtureTimestamp,
+  },
+  {
+    id: "demo-pizza-corner",
+    name: "Demo Pizza Corner",
+    description: "A sample pizza restaurant listing.",
+    address: "Demo location, Davao City",
+    coordinates: { latitude: 7.185, longitude: 125.45 },
+    cuisines: ["Italian"],
+    categories: [restaurantCategories[2]],
+    contactInformation: { phone: null, email: null, website: null },
+    status: "active",
+    timezone: "Asia/Manila",
+    operatingStatus: "closed",
+    verificationStatus: "unverified",
+    priceInformation: estimate(200, 400),
+    rating: 4.8,
+    reviewCount: 214,
+    createdAt: fixtureTimestamp,
+    updatedAt: fixtureTimestamp,
+  },
+  {
+    id: "demo-cafe",
+    name: "Demo Café",
+    description: "A sample café restaurant listing.",
+    address: "Demo location, Davao City",
+    coordinates: { latitude: 7.2, longitude: 125.448 },
+    cuisines: ["Café"],
+    categories: [restaurantCategories[3]],
+    contactInformation: { phone: null, email: null, website: null },
+    status: "active",
+    timezone: "Asia/Manila",
+    operatingStatus: "open",
+    verificationStatus: "unverified",
+    priceInformation: estimate(100, 220),
+    rating: 4.6,
+    reviewCount: 83,
+    createdAt: fixtureTimestamp,
+    updatedAt: fixtureTimestamp,
+  },
+];
+
+function menuItem(
+  menuId: string,
+  id: string,
+  name: string,
+  description: string,
+  price: number,
+  category: string,
+): MenuItem {
+  return {
+    id,
+    menuId,
+    name,
+    description,
+    price: estimate(price),
+    category,
+    isAvailable: true,
+    createdAt: fixtureTimestamp,
+    updatedAt: fixtureTimestamp,
+  };
+}
+
+function menu(
+  id: string,
+  restaurantId: string,
+  items: MenuItem[],
+): Menu {
+  return {
+    id,
+    restaurantId,
+    name: "Sample Menu",
+    description: "Fictional development fixture menu.",
+    status: "published",
+    items,
+    createdAt: fixtureTimestamp,
+    updatedAt: fixtureTimestamp,
+  };
+}
+
+export const developmentMenus: Menu[] = [
+  menu("menu-ramen", "demo-ramen-house", [
+    menuItem(
+      "menu-ramen",
+      "ramen-tonkotsu",
+      "Classic Tonkotsu Ramen",
+      "Rich pork broth, noodles, and toppings.",
+      220,
+      "Mains",
+    ),
+    menuItem(
+      "menu-ramen",
+      "ramen-spicy-miso",
+      "Spicy Miso Ramen",
+      "Miso broth with a spicy kick.",
+      250,
+      "Mains",
+    ),
+    menuItem(
+      "menu-ramen",
+      "ramen-karaage",
+      "Chicken Karaage",
+      "Japanese-style fried chicken.",
+      160,
+      "Sides",
+    ),
+  ]),
+  menu("menu-burger", "demo-burger-spot", [
+    menuItem(
+      "menu-burger",
+      "burger-cheeseburger",
+      "Classic Cheeseburger",
+      "Beef patty, cheese, and house sauce.",
+      150,
+      "Burgers",
+    ),
+    menuItem(
+      "menu-burger",
+      "burger-smash",
+      "Double Smash Burger",
+      "Two beef patties with melted cheese.",
+      220,
+      "Burgers",
+    ),
+    menuItem(
+      "menu-burger",
+      "burger-fries",
+      "French Fries",
+      "Crispy golden potato fries.",
+      90,
+      "Sides",
+    ),
+  ]),
+  menu("menu-pizza", "demo-pizza-corner", [
+    menuItem(
+      "menu-pizza",
+      "pizza-margherita",
+      "Margherita Pizza",
+      "Tomato, mozzarella, and basil.",
+      250,
+      "Pizza",
+    ),
+    menuItem(
+      "menu-pizza",
+      "pizza-pepperoni",
+      "Pepperoni Pizza",
+      "Classic pepperoni and cheese.",
+      320,
+      "Pizza",
+    ),
+    menuItem(
+      "menu-pizza",
+      "pizza-garlic-bread",
+      "Garlic Bread",
+      "Toasted bread with garlic butter.",
+      100,
+      "Sides",
+    ),
+  ]),
+  menu("menu-cafe", "demo-cafe", [
+    menuItem(
+      "menu-cafe",
+      "cafe-spanish-latte",
+      "Iced Spanish Latte",
+      "Espresso with milk and sweetened cream.",
+      150,
+      "Drinks",
+    ),
+    menuItem(
+      "menu-cafe",
+      "cafe-macchiato",
+      "Caramel Macchiato",
+      "Espresso, milk, and caramel.",
+      170,
+      "Drinks",
+    ),
+    menuItem(
+      "menu-cafe",
+      "cafe-chocolate-cake",
+      "Chocolate Cake",
+      "A slice of rich chocolate cake.",
+      130,
+      "Desserts",
+    ),
+  ]),
+];
