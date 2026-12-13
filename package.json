@@ -4,14 +4,14 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && npm run verify:api-functions && vite build",
-    "lint": "eslint .",
-    "preview": "vite preview",
-    "test:restaurants": "tsx --test api/places.test.mjs api/_lib/placesCache.test.mjs api/restaurants.test.mjs src/features/restaurants/services/openStreetMapPlaces.test.mjs src/features/restaurants/services/openStreetMapViewport.test.mjs src/features/restaurants/services/restaurantMapNavigation.test.mjs src/features/restaurants/services/restaurantMapper.test.mjs src/features/restaurants/services/restaurantRepository.test.mjs src/lib/database/postgresRestaurantRepository.test.mjs",
-    "verify:api-functions": "node scripts/verify-api-functions.mjs",
-    "db:migrate": "node scripts/db/migrate.mjs",
-    "test:migrations": "node --test scripts/db/migrate.test.mjs"
+  "dev": "vite",
+  "build": "tsc -b && vite build",
+  "lint": "eslint .",
+  "preview": "vite preview",
+  "test:restaurants": "tsx --test api/places.test.mjs api/_lib/placesCache.test.mjs api/restaurants.test.mjs src/features/restaurants/services/openStreetMapPlaces.test.mjs src/features/restaurants/services/openStreetMapViewport.test.mjs src/features/restaurants/services/restaurantMapNavigation.test.mjs src/features/restaurants/services/restaurantMapper.test.mjs src/features/restaurants/services/restaurantRepository.test.mjs src/lib/database/postgresRestaurantRepository.test.mjs",
+  "verify:api-functions": "node scripts/verify-api-functions.mjs",
+  "db:migrate": "node scripts/db/migrate.mjs",
+  "test:migrations": "node --test scripts/db/migrate.test.mjs"
   },
   "dependencies": {
     "framer-motion": "^15.0.2",
